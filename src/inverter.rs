@@ -5,7 +5,10 @@
 //! and then hold steady too (seen for up to ~80 min at night), but switching
 //! between mains and the inverter drops the input for a moment (the UPS goes
 //! on battery), so only a flat stretch that starts right after a dropout or
-//! a gap in the readings counts. Still a likelihood, not a fact.
+//! a gap in the readings counts. Once long stretches have shown the inverter's
+//! usual voltage, it is told apart sooner and more surely: it sits on that very
+//! volt from the first minutes, while mains only wanders around it. Still a
+//! likelihood, not a fact.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -19,7 +22,12 @@ const ENTER: f32 = 0.95;
 /// ...and the share below which it turns off again.
 const LEAVE: f32 = 0.8;
 /// How soon after the input came back the flat stretch has to start.
-const GRACE_SECS: u64 = 5 * 60;
+const GRACE_SECS: u64 = 60;
+/// With the usual voltage known, this long on that very volt is enough...
+const QUICK_SECS: u64 = 5 * 60;
+/// ...and over a full window at least this share has to be on it: quiet mains
+/// next to it stays below 0.8, the inverter above 0.9.
+const EXACT: f32 = 0.85;
 /// Below this the input is a dropout, not a supply.
 const MIN_INPUT_V: f32 = 100.0;
 
@@ -81,36 +89,43 @@ impl Detector {
             }
         }
         let first = self.window.front().map_or(t, |&(first, _)| first);
-        if (t - first) * 5 < WINDOW_SECS * 4 {
+        let span = t - first;
+        let full = span * 5 >= WINDOW_SECS * 4;
+        let usual = self.usual_v();
+        if self.since.is_none() && !full && (usual.is_none() || span < QUICK_SECS) {
             // Not enough readings yet to judge.
+            return None;
+        }
+        let count = |v: i32| self.counts.get(&v).copied().unwrap_or(0);
+        let share = |n: u32| n as f32 / self.window.len() as f32;
+        // An inverter's reading flips between two neighbouring volts; once its
+        // usual voltage is known, that has to be one of them.
+        let band = share(match usual {
+            Some(u) => count(u) + count(u - 1).max(count(u + 1)),
+            None => self
+                .counts
+                .iter()
+                .map(|(&v, &c)| c + count(v + 1))
+                .max()
+                .unwrap_or(0),
+        });
+        if self.since.is_some() {
+            if band < LEAVE {
+                self.end_stretch();
+            }
             return self.since;
         }
-        // An inverter's reading flips between two neighbouring volts.
-        let band = self
-            .counts
-            .iter()
-            .map(|(v, c)| c + self.counts.get(&(v + 1)).copied().unwrap_or(0))
-            .max()
-            .unwrap_or(0);
-        let share = band as f32 / self.window.len() as f32;
+        let flat = match usual.map(|u| share(count(u))) {
+            Some(exact) => exact >= ENTER || (full && band >= ENTER && exact >= EXACT),
+            None => band >= ENTER,
+        };
         // Mains turning flat on its own is not a switch to the inverter: the
         // flat stretch has to start soon after the input came back.
         let fresh = self.reset_at.is_some_and(|r| first <= r + GRACE_SECS);
-        // Once the inverter's voltage is known, the flat pair of volts has to
-        // hold it: quiet mains at 227/228 V is not an inverter at 226 V.
-        let usual = self.usual_v().is_none_or(|u| {
-            let c = |v: i32| self.counts.get(&v).copied().unwrap_or(0);
-            let pair = (c(u - 1) + c(u)).max(c(u) + c(u + 1));
-            pair as f32 / self.window.len() as f32 >= ENTER
-        });
-        match self.since {
-            // The flat stretch began with the window, not when it filled.
-            None if share >= ENTER && fresh && usual => {
-                self.since = Some(first);
-                self.stretch = self.counts.iter().map(|(&v, &c)| (v, c as u64)).collect();
-            }
-            Some(_) if share < LEAVE => self.end_stretch(),
-            _ => {}
+        if flat && fresh {
+            // The flat stretch began with the window, not when it was noticed.
+            self.since = Some(first);
+            self.stretch = self.counts.iter().map(|(&v, &c)| (v, c as u64)).collect();
         }
         self.since
     }
@@ -243,9 +258,44 @@ mod tests {
         assert_eq!(d.push(5510, 0.0, true), None);
         let quiet = (0..300).map(|i| if i % 2 == 0 { 227.0 } else { 228.0 });
         assert_eq!(feed(&mut d, 5515, quiet), None);
-        // ...but flat 227 V is still the inverter.
+        // ...and flat 227 V: the inverter sits on its very volt.
         assert_eq!(d.push(7015, 0.0, true), None);
-        assert_eq!(feed(&mut d, 7020, (0..300).map(|_| 227.0)), Some(7020));
+        assert_eq!(feed(&mut d, 7020, (0..300).map(|_| 227.0)), None);
+    }
+
+    /// A detector that knows the inverter's 226 V, just after a dropout at 4005.
+    fn taught() -> Detector {
+        let mut d = Detector::default();
+        feed(&mut d, 0, (0..800).map(|_| 226.0));
+        d.push(4005, 0.0, true);
+        assert_eq!(d.usual_v(), Some(226));
+        d
+    }
+
+    #[test]
+    fn known_voltage_is_spotted_in_five_minutes() {
+        let mut d = taught();
+        assert_eq!(feed(&mut d, 4010, (0..60).map(|_| 226.0)), None);
+        assert_eq!(d.push(4310, 226.0, false), Some(4010));
+    }
+
+    #[test]
+    fn mains_settling_next_to_the_usual_voltage_is_not() {
+        let mut d = taught();
+        // 4 minutes at 229 V, then quiet mains at 226/227 V.
+        let mains = (0..48).map(|_| 229.0);
+        let mains = mains.chain((0..400).map(|i| if i % 3 == 0 { 226.0 } else { 227.0 }));
+        for (i, v) in mains.enumerate() {
+            assert_eq!(d.push(4010 + i as u64 * 5, v, false), None);
+        }
+    }
+
+    #[test]
+    fn drifting_off_the_usual_voltage_ends_the_stretch() {
+        let mut d = taught();
+        assert!(feed(&mut d, 4010, (0..200).map(|_| 226.0)).is_some());
+        // Still flat, but around another voltage.
+        assert_eq!(feed(&mut d, 5010, (0..100).map(|_| 228.0)), None);
     }
 
     #[test]
