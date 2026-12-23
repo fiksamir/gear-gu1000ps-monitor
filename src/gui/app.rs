@@ -10,6 +10,7 @@ use gear_ups::battery::{self, runtime_text};
 use gear_ups::config::{Config, Secret};
 use gear_ups::events::{self, Kind as EventKind};
 use gear_ups::protocol::{self, Status};
+use gear_ups::schedule;
 use gear_ups::snapshot;
 use gear_ups::telegram::BotState;
 
@@ -416,7 +417,7 @@ impl eframe::App for GuiApp {
                     egui::ScrollArea::vertical()
                         .id_salt("events")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| events_tab(ui, &view));
+                        .show(ui, |ui| events_tab(ui, &view, &self.saved.outage_group));
                 }
                 Tab::Log => log_tab(ui, &view),
             });
@@ -1201,6 +1202,44 @@ impl GuiApp {
             },
         );
 
+        theme::card(ui, "ГРАФІК ВІДКЛЮЧЕНЬ", |ui| {
+            let regions = schedule::REGIONS;
+            let name = regions
+                .iter()
+                .find(|r| r.0 == f.outage_region)
+                .map_or("", |r| r.1);
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("outage_region")
+                    .selected_text(name)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for (file, name) in regions {
+                            ui.selectable_value(&mut f.outage_region, file.into(), name);
+                        }
+                    });
+                ui.label("група");
+                let shown = match f.outage_group.as_str() {
+                    "" => "немає",
+                    g => g,
+                };
+                egui::ComboBox::from_id_salt("outage_group")
+                    .selected_text(shown)
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.outage_group, String::new(), "немає");
+                        for g in (1..=6).flat_map(|a| [format!("{a}.1"), format!("{a}.2")]) {
+                            ui.selectable_value(&mut f.outage_group, g.clone(), g);
+                        }
+                    });
+            });
+            ui.label(
+                RichText::new(
+                    "Графік показано на вкладці «Події». Служба бере його з GitHub (outage-data-ua) кожні 15 хв.",
+                )
+                .color(theme::WEAK),
+            );
+        });
+
         theme::card(ui, "ІНШЕ", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Опитувати ДБЖ кожні");
@@ -1281,10 +1320,13 @@ impl GuiApp {
                 self.settings_msg = None;
             }
             if ui.button("Типові значення").clicked() {
-                // The Telegram card has its own buttons; keep the bot.
+                // The Telegram card has its own buttons; keep the bot. Where
+                // the PC is has no typical value either.
                 self.form = Config {
                     telegram_token: self.saved.telegram_token.clone(),
                     telegram_notify: self.saved.telegram_notify,
+                    outage_region: self.saved.outage_region.clone(),
+                    outage_group: self.saved.outage_group.clone(),
                     ..Config::default()
                 };
             }
@@ -1302,12 +1344,13 @@ impl GuiApp {
 }
 
 /// Power cuts and other notable events from the service log, newest first.
-fn events_tab(ui: &mut egui::Ui, view: &View) {
+fn events_tab(ui: &mut egui::Ui, view: &View, group: &str) {
     let now = snapshot::unix_now();
     let local_now = now as i64 + chart::utc_offset_secs(now);
     let (count, secs) = events::outages_since(&view.events, local_now - 30 * 86400);
     if let Ok(history) = view.history.lock() {
-        supply::card(ui, &history.supply, now);
+        supply::plan_card(ui, &view.schedule, group, now);
+        supply::card(ui, &history.supply, &view.schedule, now);
     }
     theme::card(ui, "ЗА 30 ДНІВ", |ui| {
         ui.label(if count == 0 {

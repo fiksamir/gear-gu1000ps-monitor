@@ -21,6 +21,7 @@ use gear_ups::update;
 use gear_ups::events::{self, Event};
 use gear_ups::hid::Ups;
 use gear_ups::history::{self, Sample};
+use gear_ups::schedule::{self, Schedule};
 use gear_ups::protocol::{self, Ratings, Status};
 use gear_ups::service::SERVICE_NAME;
 use gear_ups::snapshot::{self, Snapshot};
@@ -53,6 +54,8 @@ pub struct View {
     /// Readings for the chart: the service's history file plus what this
     /// window read directly while the service was stopped.
     pub history: Arc<Mutex<history::Reader>>,
+    /// Planned power cuts, if a group is set.
+    pub schedule: Arc<Schedule>,
 }
 
 pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
@@ -60,6 +63,7 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
     let shared = Arc::clone(&view);
     thread::spawn(move || {
         let mut log_modified: Option<SystemTime> = None;
+        let mut schedule_modified: Option<SystemTime> = None;
         let mut ups: Option<(Ups, f32)> = None;
         let history = shared
             .lock()
@@ -83,6 +87,15 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
                     .unwrap_or_default();
                 (Arc::new(tail(&text)), Arc::new(events::parse(&text)))
             });
+            let modified = std::fs::metadata(schedule::path())
+                .and_then(|m| m.modified())
+                .ok();
+            let new_schedule = (modified != schedule_modified)
+                .then(Schedule::load)
+                .flatten();
+            if new_schedule.is_some() {
+                schedule_modified = modified;
+            }
             if let Ok(mut h) = history.lock() {
                 h.refresh();
                 if let Some(Ok((st, _))) = &direct {
@@ -93,6 +106,9 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
                 v.service = service;
                 v.snapshot = snapshot;
                 v.direct = direct;
+                if let Some(s) = new_schedule {
+                    v.schedule = Arc::new(s);
+                }
                 if let Some((log, events)) = new_log {
                     v.log = log;
                     v.events = events;

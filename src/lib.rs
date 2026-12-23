@@ -8,6 +8,7 @@ pub mod history;
 pub mod icon;
 pub mod inverter;
 pub mod protocol;
+pub mod schedule;
 pub mod service;
 pub mod snapshot;
 pub mod supply;

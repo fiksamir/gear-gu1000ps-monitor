@@ -3,6 +3,7 @@
 use eframe::egui::{self, pos2, Color32, Rect, RichText, Sense, Vec2};
 
 use gear_ups::events::duration_text;
+use gear_ups::schedule::{hm, Day, Range, Schedule};
 use gear_ups::supply::{totals, Period, Source};
 
 use crate::chart::{civil_from_days, date_time, utc_offset_secs, weekday, WEEKDAYS};
@@ -29,7 +30,72 @@ fn name(s: Source) -> &'static str {
     }
 }
 
-pub fn card(ui: &mut egui::Ui, periods: &[Period], now: u64) {
+fn ranges_text(ranges: &[Range]) -> String {
+    let texts: Vec<String> = ranges
+        .iter()
+        .map(|&(a, b)| format!("{}–{}", hm(a), hm(b)))
+        .collect();
+    texts.join(",  ")
+}
+
+/// Planned cuts for today and tomorrow and what comes next.
+pub fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
+    if group.is_empty() {
+        return;
+    }
+    theme::card(
+        ui,
+        &format!("ГРАФІК ВІДКЛЮЧЕНЬ · ГРУПА {group}"),
+        |ui| {
+            let local = now as i64 + utc_offset_secs(now);
+            let (today, minute) = (local.div_euclid(DAY), (local.rem_euclid(DAY) / 60) as u32);
+            // Days saved for the previous group do not count.
+            let known = |day: i64| schedule.days.get(&day).filter(|d| d.group == group);
+            let next = known(today).and_then(|_| schedule.at(today, minute));
+            if let Some((off, change)) = next {
+                let when = change.map(|m| {
+                    let left = duration_text((m - minute) as i64 * 60);
+                    let day = if m > 1440 { "завтра о " } else { "о " };
+                    format!("{day}{} (через {left})", hm(m))
+                });
+                let text = match (off, when) {
+                    (true, Some(w)) => format!("За графіком світла зараз немає, увімкнуть {w}"),
+                    (true, None) => "За графіком світла зараз немає до кінця доби".into(),
+                    (false, Some(w)) => format!("За графіком світло є, вимкнуть {w}"),
+                    (false, None) => "За графіком світло є, вимкнень попереду немає".into(),
+                };
+                let color = if off { Level::Warn } else { Level::Ok }.color();
+                theme::lamp(ui, &text, true, color);
+            }
+            egui::Grid::new("plan").spacing([24.0, 4.0]).show(ui, |ui| {
+                for (label, day) in [("Сьогодні", today), ("Завтра", today + 1)] {
+                    ui.label(label);
+                    match known(day) {
+                        None => ui.label(RichText::new("графіка ще немає").color(theme::WEAK)),
+                        Some(d) if d.off.is_empty() && d.maybe.is_empty() => {
+                            ui.label("без відключень")
+                        }
+                        Some(d) => {
+                            let mut text = ranges_text(&d.off);
+                            if !d.maybe.is_empty() {
+                                let gap = if text.is_empty() { "" } else { ";  " };
+                                text += &format!("{gap}можливо {}", ranges_text(&d.maybe));
+                            }
+                            ui.label(RichText::new(text).strong())
+                        }
+                    };
+                    ui.end_row();
+                }
+            });
+            if !schedule.updated.is_empty() {
+                let note = format!("Дані ДТЕК від {}", schedule.updated);
+                ui.label(RichText::new(note).size(12.0).color(theme::WEAK));
+            }
+        },
+    );
+}
+
+pub fn card(ui: &mut egui::Ui, periods: &[Period], schedule: &Schedule, now: u64) {
     theme::card(ui, "ЖИВЛЕННЯ", |ui| {
         let Some(first) = periods.first().map(|p| p.from) else {
             ui.label(RichText::new("Даних ще немає.").color(theme::WEAK));
@@ -75,7 +141,8 @@ pub fn card(ui: &mut egui::Ui, periods: &[Period], now: u64) {
                     egui::Label::new(RichText::new(label).monospace().color(theme::WEAK)),
                 );
                 let width = (ui.available_width() - 190.0).max(120.0);
-                strip(ui, periods, from, to, offset, width);
+                let plan = schedule.days.get(&day);
+                strip(ui, periods, plan, (from, to), offset, width);
                 let out = inverter + battery;
                 ui.label(if out == 0 {
                     RichText::new("світло було").color(theme::WEAK)
@@ -86,7 +153,7 @@ pub fn card(ui: &mut egui::Ui, periods: &[Period], now: u64) {
         }
         ui.label(
             RichText::new(
-                "Смуга — доба від 00:00 до 24:00. Сіре — ПК або служба не працювали, тож що було зі світлом, невідомо.",
+                "Смуга — доба від 00:00 до 24:00. Сіре — ПК або служба не працювали, тож що було зі світлом, невідомо. Темна риска знизу — відключення за графіком.",
             )
             .size(12.0)
             .color(theme::WEAK),
@@ -94,9 +161,29 @@ pub fn card(ui: &mut egui::Ui, periods: &[Period], now: u64) {
     });
 }
 
-fn strip(ui: &mut egui::Ui, periods: &[Period], from: u64, to: u64, offset: i64, width: f32) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
+fn strip(
+    ui: &mut egui::Ui,
+    periods: &[Period],
+    plan: Option<&Day>,
+    (from, to): (u64, u64),
+    offset: i64,
+    width: f32,
+) {
+    let (all, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+    let rect = Rect::from_min_size(all.min, Vec2::new(width, 16.0));
     let p = ui.painter();
+    if let Some(d) = plan {
+        let slate = Color32::from_rgb(51, 65, 85);
+        let lines = [(&d.off, slate), (&d.maybe, slate.gamma_multiply(0.4))];
+        for (ranges, color) in lines {
+            for &(a, b) in ranges {
+                let x = |m: u32| all.left() + m as f32 / 1440.0 * all.width();
+                let bar =
+                    Rect::from_min_max(pos2(x(a), all.bottom() - 4.0), pos2(x(b), all.bottom()));
+                p.rect_filled(bar, 0.0, color);
+            }
+        }
+    }
     p.rect_filled(rect, 3.0, theme::BORDER);
     let x = |t: u64| {
         let share = t.saturating_sub(from) as f32 / (to - from) as f32;
@@ -123,15 +210,23 @@ fn strip(ui: &mut egui::Ui, periods: &[Period], from: u64, to: u64, offset: i64,
         let hit = shown()
             .filter(|q| x(q.from) - 2.0 <= pos.x && pos.x <= x(q.to) + 2.0)
             .min_by_key(|q| q.to - q.from);
+        let mut lines = Vec::new();
         if let Some(q) = hit {
             let local = |t: u64| date_time((t as i64 + offset) as f64);
-            response.on_hover_text(format!(
+            lines.push(format!(
                 "{}: {} – {} ({})",
                 name(q.source),
                 local(q.from),
                 local(q.to),
                 duration_text((q.to - q.from) as i64)
             ));
+        }
+        if let Some(d) = plan.filter(|d| !d.off.is_empty()) {
+            let (group, off) = (&d.group, ranges_text(&d.off));
+            lines.push(format!("Графік групи {group}: {off}"));
+        }
+        if !lines.is_empty() {
+            response.on_hover_text(lines.join("\n"));
         }
     }
 }

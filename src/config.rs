@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::schedule;
 use crate::winutil::{data_dir, log};
 
 const HEADER: &str =
@@ -43,6 +44,10 @@ pub struct Config {
     pub telegram_token: Secret,
     /// Send power cuts, low battery etc. to the linked Telegram chat.
     pub telegram_notify: bool,
+    /// Whose planned power cuts to show: a file of `schedule::REGIONS` and
+    /// the outage group, like "3.2" (empty = none).
+    pub outage_region: String,
+    pub outage_group: String,
 }
 
 /// A value kept out of the log: `Config` is logged with `{:?}`.
@@ -78,6 +83,8 @@ impl Default for Config {
             beeper_on: None,
             telegram_token: Secret::default(),
             telegram_notify: true,
+            outage_region: schedule::REGIONS[0].0.into(),
+            outage_group: String::new(),
         }
     }
 }
@@ -135,6 +142,13 @@ impl Config {
         self.ups_power_w = self.ups_power_w.clamp(100, 10_000);
         self.battery_ah = self.battery_ah.clamp(1.0, 500.0);
         self.temp_alarm_c = self.temp_alarm_c.min(90);
+        self.outage_group = self.outage_group.trim().to_string();
+        if !schedule::valid_group(&self.outage_group) {
+            self.outage_group.clear();
+        }
+        if !schedule::REGIONS.iter().any(|r| r.0 == self.outage_region) {
+            self.outage_region = schedule::REGIONS[0].0.into();
+        }
         self.telegram_token.0 = self.telegram_token.0.trim().to_string();
         self
     }
