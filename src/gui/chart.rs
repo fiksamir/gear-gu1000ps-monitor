@@ -12,6 +12,7 @@ use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 use gear_ups::history::{Reader, Sample, ARCHIVE_SECS, GAP_SECS};
+use gear_ups::supply::Source;
 
 use crate::tray::Level;
 
@@ -323,7 +324,7 @@ fn axis_label(x: f64, labels: Labels) -> String {
 }
 
 /// "10.10 14:05" for the tooltip.
-fn date_time(x: f64) -> String {
+pub(crate) fn date_time(x: f64) -> String {
     let secs = x.round() as i64;
     let (_, month, day) = civil_from_days(secs.div_euclid(DAY));
     format!("{day:02}.{month:02} {}", hm(secs.rem_euclid(DAY)))
@@ -344,14 +345,14 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-const WEEKDAYS: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
+pub(crate) const WEEKDAYS: [&str; 7] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"];
 const MONTHS: [&str; 12] = [
     "січень", "лютий", "березень", "квітень", "травень", "червень", "липень", "серпень",
     "вересень", "жовтень", "листопад", "грудень",
 ];
 
 /// Monday = 0 for days since 1970-01-01 (a Thursday).
-fn weekday(day: i64) -> usize {
+pub(crate) fn weekday(day: i64) -> usize {
     (day + 3).rem_euclid(7) as usize
 }
 
@@ -455,7 +456,7 @@ fn day_bar(
 }
 
 /// Days since 1970-01-01 to (year, month, day); Howard Hinnant's algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -660,6 +661,12 @@ pub fn show(
         };
     let height = ((ui.available_height() - rows * row_chrome) / rows).max(120.0);
     let mut moved: Option<(usize, usize)> = None;
+    let inverter: Vec<(u64, u64)> = history
+        .supply
+        .iter()
+        .filter(|p| p.source == Source::Inverter)
+        .map(|p| (p.from, p.to))
+        .collect();
     let draw = |ui: &mut egui::Ui, kind: Kind, ctx: PlotCtx| match kind {
         Kind::Voltage => plot(
             ui,
@@ -761,7 +768,7 @@ pub fn show(
                     offset,
                     x_range: x_range.clone(),
                     labels,
-                    inverter: &history.inverter.list,
+                    inverter: &inverter,
                     can_up: i > 0,
                     can_down: i < last,
                 };

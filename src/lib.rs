@@ -10,6 +10,7 @@ pub mod inverter;
 pub mod protocol;
 pub mod service;
 pub mod snapshot;
+pub mod supply;
 pub mod telegram;
 pub mod update;
 pub mod winutil;

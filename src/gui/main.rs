@@ -7,6 +7,7 @@ mod app;
 mod backend;
 mod chart;
 mod diagram;
+mod supply;
 mod theme;
 mod tray;
 

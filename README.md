@@ -125,6 +125,10 @@ target\release\gear-ups.exe install --disable-vendor
 - налаштування: `C:\ProgramData\GearUps\config.toml`;
 - журнал: `C:\ProgramData\GearUps\gear-ups.log`;
 - поточний стан для вікна: `C:\ProgramData\GearUps\status.json`;
+- журнал живлення «мережа / інвертор / батарея»: `C:\ProgramData\GearUps\supply.csv`
+  (рядок на кожен період, зберігається назавжди; на вкладці «Події» з нього
+  підсумки й смуга на кожну добу)
+- звична напруга зовнішнього інвертора: `C:\ProgramData\GearUps\inverter.json`
 - історія показників для графіка: `C:\ProgramData\GearUps\history.csv`
   (рядок на кожне опитування; при 4 МБ файл стає `history.csv.old`,
   тож зберігається приблизно тиждень).

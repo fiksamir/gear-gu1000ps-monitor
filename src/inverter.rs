@@ -11,8 +11,13 @@
 //! likelihood, not a fact.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
 
-use crate::history::{Sample, GAP_SECS};
+use serde::{Deserialize, Serialize};
+
+use crate::history::GAP_SECS;
+use crate::winutil::data_dir;
 
 /// How long the input has to stay flat before it counts as an inverter.
 pub const WINDOW_SECS: u64 = 15 * 60;
@@ -22,7 +27,7 @@ const ENTER: f32 = 0.95;
 /// ...and the share below which it turns off again.
 const LEAVE: f32 = 0.8;
 /// How soon after the input came back the flat stretch has to start.
-const GRACE_SECS: u64 = 60;
+pub const GRACE_SECS: u64 = 60;
 /// With the usual voltage known, this long on that very volt is enough...
 const QUICK_SECS: u64 = 5 * 60;
 /// ...and over a full window at least this share has to be on it: quiet mains
@@ -47,12 +52,28 @@ pub struct Detector {
     /// Readings per volt of all stretches of at least `LEARN_SECS`: the
     /// inverter's usual output is the most common of them.
     learned: HashMap<i32, u64>,
+    /// The usual output saved earlier, until `learned` has its own.
+    known: Option<i32>,
+    /// Readings per volt since `reset_at`.
+    run: HashMap<i32, u64>,
 }
 
 /// Stretches at least this long teach the inverter's usual voltage.
 const LEARN_SECS: u64 = 60 * 60;
+/// This long almost only on one volt since the input came back is an inverter
+/// whatever its usual voltage was: another one, or its settings changed.
+const RELEARN_SECS: u64 = 2 * 60 * 60;
+const RELEARN: f32 = 0.97;
 
 impl Detector {
+    /// A detector that starts out with a saved usual voltage.
+    pub fn knowing(known: Option<i32>) -> Detector {
+        Detector {
+            known,
+            ..Detector::default()
+        }
+    }
+
     /// Feeds one reading; returns since when (unix seconds) the input has
     /// looked like an inverter's, if it does.
     pub fn push(&mut self, t: u64, input_v: f32, on_battery: bool) -> Option<u64> {
@@ -71,6 +92,8 @@ impl Detector {
         let v = input_v.round() as i32;
         self.reset_at.get_or_insert(t);
         self.last_t = t;
+        *self.run.entry(v).or_default() += 1;
+        self.relearn();
         if self.since.is_some() {
             *self.stretch.entry(v).or_default() += 1;
         }
@@ -140,6 +163,21 @@ impl Detector {
             .iter()
             .max_by_key(|&(v, c)| (*c, -*v))
             .map(|(v, _)| *v)
+            .or(self.known)
+    }
+
+    fn relearn(&mut self) {
+        let Some(from) = self.reset_at.filter(|r| self.last_t - r >= RELEARN_SECS) else {
+            return;
+        };
+        let Some((&v, &n)) = self.run.iter().max_by_key(|&(_, n)| *n) else {
+            return;
+        };
+        let all: u64 = self.run.values().sum();
+        if n as f32 / all as f32 >= RELEARN && self.usual_v() != Some(v) {
+            self.learned = HashMap::from([(v, n)]);
+            self.since.get_or_insert(from);
+        }
     }
 
     /// Ends the current stretch; a long one teaches the usual voltage.
@@ -158,41 +196,29 @@ impl Detector {
         self.end_stretch();
         self.window.clear();
         self.counts.clear();
+        self.run.clear();
         self.reset_at = None;
     }
 }
 
-/// Collects the inverter stretches of a sample series as `(from, to)`.
-#[derive(Debug, Default, Clone)]
-pub struct Periods {
-    detector: Detector,
-    pub list: Vec<(u64, u64)>,
-    open: bool,
+#[derive(Serialize, Deserialize)]
+struct Known {
+    usual_v: i32,
 }
 
-impl Periods {
-    /// The detector after the samples so far, to go on from live readings.
-    pub fn into_detector(self) -> Detector {
-        self.detector
-    }
+fn path() -> PathBuf {
+    data_dir().join("inverter.json")
+}
 
-    pub fn push(&mut self, s: &Sample) {
-        match self.detector.push(s.t, s.input_v, s.on_battery) {
-            Some(_) if self.open => {
-                if let Some(p) = self.list.last_mut() {
-                    p.1 = s.t;
-                }
-            }
-            Some(since) => {
-                match self.list.last_mut() {
-                    // Back within a window of the last stretch: the same one.
-                    Some(p) if since <= p.1 => p.1 = s.t,
-                    _ => self.list.push((since, s.t)),
-                }
-                self.open = true;
-            }
-            None => self.open = false,
-        }
+/// The usual voltage saved by the service, so it outlives the history.
+pub fn load_usual() -> Option<i32> {
+    let text = fs::read_to_string(path()).ok()?;
+    serde_json::from_str::<Known>(&text).ok().map(|k| k.usual_v)
+}
+
+pub fn save_usual(usual_v: i32) {
+    if let Ok(text) = serde_json::to_string_pretty(&Known { usual_v }) {
+        let _ = fs::write(path(), text);
     }
 }
 
@@ -291,6 +317,15 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_inverter_is_learned_anew() {
+        let mut d = Detector::knowing(Some(226));
+        // Two hours at 230 V: too odd for mains.
+        assert_eq!(feed(&mut d, 0, (0..1440).map(|_| 230.0)), None);
+        assert_eq!(d.push(7200, 230.0, false), Some(0));
+        assert_eq!(d.usual_v(), Some(230));
+    }
+
+    #[test]
     fn drifting_off_the_usual_voltage_ends_the_stretch() {
         let mut d = taught();
         assert!(feed(&mut d, 4010, (0..200).map(|_| 226.0)).is_some());
@@ -305,54 +340,5 @@ mod tests {
         assert_eq!(d.push(1000, 226.0, true), None);
         assert_eq!(feed(&mut d, 1005, (0..100).map(|_| 226.0)), None);
         assert_eq!(d.push(1005 + 100 * 5 + GAP_SECS + 1, 226.0, false), None);
-    }
-
-    #[test]
-    fn periods_cover_the_flat_stretch() {
-        let mut p = Periods::default();
-        let mut t = 0;
-        let mut add = |v: f32| {
-            t += 5;
-            p.push(&Sample {
-                t,
-                input_v: v,
-                output_v: v,
-                load_pct: 10.0,
-                battery_v: 27.0,
-                on_battery: false,
-                temp_c: 30.0,
-                charge_pct: f32::NAN,
-                counted_pct: f32::NAN,
-            });
-        };
-        (0..300).for_each(|_| add(226.0));
-        (0..100).for_each(|i| add(224.0 + (i * 7 % 9) as f32));
-        assert_eq!(p.list.len(), 1);
-        let (from, to) = p.list[0];
-        assert_eq!(from, 5);
-        assert!((1500..2000).contains(&to));
-    }
-
-    /// Replays the real history on this PC: `cargo test replay -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn replay() {
-        let mut r = crate::history::Reader::default();
-        r.refresh();
-        let mut p = Periods::default();
-        r.samples.iter().for_each(|s| p.push(s));
-        for &(from, to) in &p.list {
-            let v: Vec<f32> = r
-                .samples
-                .iter()
-                .filter(|s| (from..=to).contains(&s.t))
-                .map(|s| s.input_v)
-                .collect();
-            let mut counts = HashMap::new();
-            v.iter().for_each(|&x| *counts.entry(x as i32).or_insert(0) += 1);
-            let (mode, n) = counts.into_iter().max_by_key(|&(_, n)| n).unwrap_or((0, 0));
-            let pct = n * 100 / v.len().max(1);
-            println!("{from} .. {to}: {} min, {mode} V in {pct} %", (to - from) / 60);
-        }
     }
 }

@@ -16,6 +16,7 @@ use gear_ups::telegram::BotState;
 use crate::backend::{self, Outcome, SvcState, UpdateState, View};
 use crate::chart;
 use crate::diagram;
+use crate::supply;
 use crate::theme;
 use crate::tray::{Level, Requests, Tray};
 
@@ -411,7 +412,12 @@ impl eframe::App for GuiApp {
                     }
                 }
                 Tab::Settings => self.settings_tab(ui, &ctx, summary.status.as_ref()),
-                Tab::Events => events_tab(ui, &view),
+                Tab::Events => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("events")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| events_tab(ui, &view));
+                }
                 Tab::Log => log_tab(ui, &view),
             });
 
@@ -1300,6 +1306,9 @@ fn events_tab(ui: &mut egui::Ui, view: &View) {
     let now = snapshot::unix_now();
     let local_now = now as i64 + chart::utc_offset_secs(now);
     let (count, secs) = events::outages_since(&view.events, local_now - 30 * 86400);
+    if let Ok(history) = view.history.lock() {
+        supply::card(ui, &history.supply, now);
+    }
     theme::card(ui, "ЗА 30 ДНІВ", |ui| {
         ui.label(if count == 0 {
             "Відключень мережі не було.".to_string()
@@ -1311,35 +1320,30 @@ fn events_tab(ui: &mut egui::Ui, view: &View) {
         });
     });
     theme::card(ui, "ПОДІЇ", |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("events")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if view.events.is_empty() {
-                    ui.label(RichText::new("Подій ще не було.").color(theme::WEAK));
+        if view.events.is_empty() {
+            ui.label(RichText::new("Подій ще не було.").color(theme::WEAK));
+        }
+        for e in view.events.iter().rev() {
+            let color = match e.kind {
+                EventKind::PowerLost | EventKind::BatteryLow | EventKind::Fault => {
+                    Level::Alarm.color()
                 }
-                for e in view.events.iter().rev() {
-                    let color = match e.kind {
-                        EventKind::PowerLost | EventKind::BatteryLow | EventKind::Fault => {
-                            Level::Alarm.color()
-                        }
-                        k if k.is_problem() => Level::Warn.color(),
-                        _ => Level::Ok.color(),
-                    };
-                    let mut title = e.title.to_string();
-                    if let Some(s) = e.on_battery_secs {
-                        title += &format!(" · від батареї {}", events::duration_text(s));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&e.time[..16]).monospace().color(theme::WEAK));
-                        theme::lamp(ui, &title, true, color);
-                    });
-                    if !e.detail.is_empty() {
-                        ui.label(RichText::new(&e.detail).size(12.0).color(theme::WEAK));
-                    }
-                    ui.add_space(4.0);
-                }
+                k if k.is_problem() => Level::Warn.color(),
+                _ => Level::Ok.color(),
+            };
+            let mut title = e.title.to_string();
+            if let Some(s) = e.on_battery_secs {
+                title += &format!(" · від батареї {}", events::duration_text(s));
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&e.time[..16]).monospace().color(theme::WEAK));
+                theme::lamp(ui, &title, true, color);
             });
+            if !e.detail.is_empty() {
+                ui.label(RichText::new(&e.detail).size(12.0).color(theme::WEAK));
+            }
+            ui.add_space(4.0);
+        }
     });
 }
 

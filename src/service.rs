@@ -18,9 +18,10 @@ use crate::config::{self, Config};
 use crate::events;
 use crate::hid::Ups;
 use crate::history;
-use crate::inverter::Detector;
+use crate::inverter;
 use crate::protocol::{self, Ratings, Status};
 use crate::snapshot::{self, Snapshot};
+use crate::supply::{Journal, Tracker};
 use crate::telegram::{self, Note, Remote};
 use crate::winutil::{self, log, ShutdownKind};
 
@@ -192,8 +193,11 @@ struct Monitor {
     /// and keep answering with the same stale line.
     last_raw: Option<String>,
     archiver: history::Archiver,
-    /// Whether the input looks fed by a separate battery inverter.
-    inverter: Detector,
+    /// What feeds the input: mains, a separate battery inverter or nothing.
+    supply: Tracker,
+    journal: Journal,
+    /// The inverter's usual voltage as saved in its file.
+    usual_v: Option<i32>,
     raw_changed_at: Instant,
     frozen: bool,
     hot: bool,
@@ -211,22 +215,22 @@ struct Monitor {
 /// byte-for-byte identical this long means the USB bridge has hung.
 const FROZEN_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// A detector primed with the whole history: it knows the inverter's usual
-/// voltage, and a restart does not hide a running inverter for the length
-/// of the window.
-fn recent_inverter() -> Detector {
+/// A tracker primed with the whole history: it knows the inverter's usual
+/// voltage, a restart does not hide a running inverter for the length of the
+/// window, and the periods the service did not live to record are in it.
+fn recent_supply() -> Tracker {
     let mut reader = history::Reader::default();
     reader.refresh();
-    let detector = std::mem::take(&mut reader.inverter).into_detector();
-    if let Some(v) = detector.usual_v() {
-        log(&format!("звична напруга інвертора за історією: {v} В"));
+    let tracker = std::mem::take(&mut reader.tracker);
+    if let Some(v) = tracker.detector.usual_v() {
+        log(&format!("звична напруга інвертора: {v} В"));
     }
-    detector
+    tracker
 }
 
 impl Monitor {
     fn new(cfg: Config, bot: telegram::Handle) -> Monitor {
-        Monitor {
+        let mut monitor = Monitor {
             cfg,
             ups: None,
             nominal_battery_v: 24.0,
@@ -240,7 +244,9 @@ impl Monitor {
             ups_off_sent: false,
             last_raw: None,
             archiver: history::Archiver::default(),
-            inverter: recent_inverter(),
+            supply: recent_supply(),
+            journal: Journal::open(),
+            usual_v: inverter::load_usual(),
             raw_changed_at: Instant::now(),
             frozen: false,
             hot: false,
@@ -248,7 +254,9 @@ impl Monitor {
             beeper_tried: false,
             bot,
             timeout_cancelled: false,
-        }
+        };
+        monitor.record_supply();
+        monitor
     }
 
     fn notify(&self, note: Note) {
@@ -377,7 +385,7 @@ impl Monitor {
             // Only fresh readings go to the history; publish() also runs
             // from on_power_down with the last known status.
             let mut sample = history::Sample::from_status(snapshot::unix_now(), &s);
-            self.track_inverter(&sample);
+            self.track_supply(&sample);
             // After handle(), so the gauge has counted this poll.
             self.handle(s);
             sample.counted_pct = self.counted_charge();
@@ -387,9 +395,24 @@ impl Monitor {
         self.publish();
     }
 
-    fn track_inverter(&mut self, s: &history::Sample) {
-        let was = self.inverter.since();
-        let now = self.inverter.push(s.t, s.input_v, s.on_battery);
+    /// Saves finished supply periods and the inverter's usual voltage.
+    fn record_supply(&mut self) {
+        let finished = self.supply.take_finished();
+        if let Err(e) = self.journal.append(&finished) {
+            log(&format!("не вдалося записати журнал живлення: {e}"));
+        }
+        let usual_v = self.supply.detector.usual_v();
+        if let Some(v) = usual_v.filter(|_| usual_v != self.usual_v) {
+            inverter::save_usual(v);
+            self.usual_v = usual_v;
+        }
+    }
+
+    fn track_supply(&mut self, s: &history::Sample) {
+        let was = self.supply.detector.since();
+        self.supply.push(s);
+        let now = self.supply.detector.since();
+        self.record_supply();
         match (was, now) {
             (None, Some(since)) => log(&format!(
                 "вхідна напруга вже {} хв тримається рівно {:.0} В: схоже, ДБЖ живиться від інвертора",
@@ -693,7 +716,7 @@ impl Monitor {
             battery_capacity_ah: Some(capacity),
             battery_learned_on: self.gauge.learned_on.clone(),
             telegram: Some(self.bot.state()),
-            inverter_since_unix: self.inverter.since().filter(|_| connected && !on_battery),
+            inverter_since_unix: self.supply.detector.since().filter(|_| connected && !on_battery),
         });
     }
 

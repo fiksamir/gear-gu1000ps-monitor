@@ -12,7 +12,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::inverter::{self, Detector};
 use crate::protocol::Status;
+use crate::supply::{self, Period, Tracker};
 use crate::winutil::data_dir;
 
 const MAX_BYTES: u64 = 4_000_000;
@@ -210,11 +212,16 @@ pub struct Reader {
     archive_offset: u64,
     /// 5-minute means from `history-archive.csv`, oldest first.
     pub archive: Vec<Sample>,
-    /// Stretches of `samples` that look fed by an inverter; the means of the
-    /// archive are too coarse to tell.
-    pub inverter: crate::inverter::Periods,
-    /// How many of `samples` `inverter` has seen.
-    inverter_fed: usize,
+    /// What fed the input over `samples`; the means of the archive are too
+    /// coarse to tell.
+    pub tracker: Tracker,
+    /// How many of `samples` `tracker` has seen.
+    tracked: usize,
+    /// `supply.csv` and its size when read.
+    recorded: Vec<Period>,
+    recorded_len: u64,
+    /// The recorded periods and, after them, those of `tracker`.
+    pub supply: Vec<Period>,
 }
 
 impl Reader {
@@ -227,8 +234,8 @@ impl Reader {
             self.loaded = true;
             self.samples.clear();
             self.offset = 0;
-            self.inverter = Default::default();
-            self.inverter_fed = 0;
+            self.tracker = Tracker::new(Detector::knowing(inverter::load_usual()));
+            self.tracked = 0;
             if let Ok(text) = fs::read_to_string(old_path()) {
                 parse_all(&text, &mut self.samples);
             }
@@ -240,7 +247,15 @@ impl Reader {
                 changed |= consumed > 0;
             }
         }
-        self.feed_inverter();
+        let len = fs::metadata(supply::path()).map(|m| m.len()).unwrap_or(0);
+        if len != self.recorded_len {
+            self.recorded = supply::load();
+            self.recorded_len = len;
+            changed = true;
+        }
+        if changed {
+            self.track();
+        }
         let path = archive_path();
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if len < self.archive_offset {
@@ -261,15 +276,16 @@ impl Reader {
     pub fn push_live(&mut self, s: Sample) {
         if self.samples.last().is_none_or(|last| s.t > last.t) {
             self.samples.push(s);
-            self.feed_inverter();
+            self.track();
         }
     }
 
-    fn feed_inverter(&mut self) {
-        for s in &self.samples[self.inverter_fed.min(self.samples.len())..] {
-            self.inverter.push(s);
+    fn track(&mut self) {
+        for s in &self.samples[self.tracked.min(self.samples.len())..] {
+            self.tracker.push(s);
         }
-        self.inverter_fed = self.samples.len();
+        self.tracked = self.samples.len();
+        self.supply = supply::merge(&self.recorded, self.tracker.periods());
     }
 }
 
