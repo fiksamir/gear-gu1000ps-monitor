@@ -1,7 +1,7 @@
 //! Everything the window shows, gathered off the UI thread, and the actions
 //! its buttons trigger.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,6 +20,7 @@ use gear_ups::update;
 
 use gear_ups::events::{self, Event};
 use gear_ups::hid::Ups;
+use gear_ups::channel::{self, Channel, Light};
 use gear_ups::history::{self, Sample};
 use gear_ups::schedule::{self, Schedule};
 use gear_ups::protocol::{self, Ratings, Status};
@@ -56,6 +57,8 @@ pub struct View {
     pub history: Arc<Mutex<history::Reader>>,
     /// Planned power cuts, if a group is set.
     pub schedule: Arc<Schedule>,
+    /// What the outage channel says about the power, if one is set.
+    pub lights: Arc<Vec<Light>>,
 }
 
 pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
@@ -64,6 +67,7 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
     thread::spawn(move || {
         let mut log_modified: Option<SystemTime> = None;
         let mut schedule_modified: Option<SystemTime> = None;
+        let mut channel_modified: Option<SystemTime> = None;
         let mut ups: Option<(Ups, f32)> = None;
         let history = shared
             .lock()
@@ -87,15 +91,9 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
                     .unwrap_or_default();
                 (Arc::new(tail(&text)), Arc::new(events::parse(&text)))
             });
-            let modified = std::fs::metadata(schedule::path())
-                .and_then(|m| m.modified())
-                .ok();
-            let new_schedule = (modified != schedule_modified)
-                .then(Schedule::load)
-                .flatten();
-            if new_schedule.is_some() {
-                schedule_modified = modified;
-            }
+            let new_schedule =
+                if_changed(&schedule::path(), &mut schedule_modified, Schedule::load);
+            let new_channel = if_changed(&channel::path(), &mut channel_modified, Channel::load);
             if let Ok(mut h) = history.lock() {
                 h.refresh();
                 if let Some(Ok((st, _))) = &direct {
@@ -109,6 +107,9 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
                 if let Some(s) = new_schedule {
                     v.schedule = Arc::new(s);
                 }
+                if let Some(c) = new_channel {
+                    v.lights = Arc::new(c.lights());
+                }
                 if let Some((log, events)) = new_log {
                     v.log = log;
                     v.events = events;
@@ -119,6 +120,20 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
         }
     });
     view
+}
+
+/// Loads a file again once it was written; retried until it loads.
+fn if_changed<T>(
+    path: &Path,
+    seen: &mut Option<SystemTime>,
+    load: impl Fn() -> Option<T>,
+) -> Option<T> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let new = (modified != *seen).then(load).flatten();
+    if new.is_some() {
+        *seen = modified;
+    }
+    new
 }
 
 fn service_state() -> SvcState {

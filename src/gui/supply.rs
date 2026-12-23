@@ -2,10 +2,14 @@
 
 use eframe::egui::{self, pos2, Color32, Rect, RichText, Sense, Vec2};
 
+use gear_ups::channel::{fill, Light};
+use gear_ups::config::Config;
 use gear_ups::events::duration_text;
 use gear_ups::schedule::{hm, Day, Range, Schedule};
+use gear_ups::snapshot::unix_now;
 use gear_ups::supply::{totals, Period, Source};
 
+use crate::backend::View;
 use crate::chart::{civil_from_days, date_time, utc_offset_secs, weekday, WEEKDAYS};
 use crate::theme;
 use crate::tray::Level;
@@ -39,7 +43,7 @@ fn ranges_text(ranges: &[Range]) -> String {
 }
 
 /// Planned cuts for today and tomorrow and what comes next.
-pub fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
+fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
     if group.is_empty() {
         return;
     }
@@ -95,45 +99,113 @@ pub fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) 
     );
 }
 
-pub fn card(ui: &mut egui::Ui, periods: &[Period], schedule: &Schedule, now: u64) {
-    theme::card(ui, "ЖИВЛЕННЯ", |ui| {
-        let Some(first) = periods.first().map(|p| p.from) else {
-            ui.label(RichText::new("Даних ще немає.").color(theme::WEAK));
-            return;
-        };
+/// The whole tab.
+pub fn tab(ui: &mut egui::Ui, view: &View, cfg: &Config) {
+    let now = unix_now();
+    plan_card(ui, &view.schedule, &cfg.outage_group, now);
+    let lights: &[Light] = if cfg.outage_channel.is_empty() {
+        &[]
+    } else {
+        &view.lights
+    };
+    if let Ok(history) = view.history.lock() {
+        card(ui, &history.supply, lights, &view.schedule, now);
+    }
+}
+
+fn light_color(on: bool) -> Color32 {
+    if on {
+        Color32::from_rgb(178, 223, 188)
+    } else {
+        Color32::from_rgb(255, 217, 153)
+    }
+}
+
+fn light_name(on: bool) -> &'static str {
+    if on {
+        "Світло було (канал)"
+    } else {
+        "Світла не було (канал)"
+    }
+}
+
+/// Seconds with and without power according to the channel.
+fn light_totals(lights: &[Light], from: u64, to: u64) -> (u64, u64) {
+    let sum = |on: bool| {
+        lights
+            .iter()
+            .filter(|l| l.on == on)
+            .map(|l| l.to.min(to).saturating_sub(l.from.max(from)))
+            .sum()
+    };
+    (sum(true), sum(false))
+}
+
+fn card(ui: &mut egui::Ui, periods: &[Period], lights: &[Light], schedule: &Schedule, now: u64) {
+    theme::card(ui, "ЧИ БУЛО СВІТЛО", |ui| {
         let offset = utc_offset_secs(now);
         let today = (now as i64 + offset).div_euclid(DAY);
         let start = |day: i64| (day * DAY - offset).max(0) as u64;
+        let filled = fill(periods, lights, start(today - 29), now);
+        let first = periods.first().map(|p| p.from);
+        let first = first
+            .into_iter()
+            .chain(filled.first().map(|l| l.from))
+            .min();
+        let Some(first) = first else {
+            ui.label(RichText::new("Даних ще немає.").color(theme::WEAK));
+            return;
+        };
 
         egui::Grid::new("supply_totals")
             .spacing([24.0, 4.0])
             .show(ui, |ui| {
+                let weak = |ui: &mut egui::Ui, text: &str| {
+                    ui.label(RichText::new(text).color(theme::WEAK));
+                };
                 ui.label("");
-                for s in Source::ALL {
-                    theme::lamp(ui, name(s), true, color(s));
-                }
-                ui.label(RichText::new("Без даних").color(theme::WEAK));
+                ui.label("Світло було");
+                ui.label("Без світла");
+                weak(ui, "ПК від інвертора");
+                weak(ui, "ПК від батареї ДБЖ");
+                weak(ui, "Невідомо");
                 ui.end_row();
                 for (label, days) in [("Сьогодні", 1), ("7 днів", 7), ("30 днів", 30)]
                 {
                     let from = start(today - days + 1).max(first);
-                    let sums = totals(periods, from, now);
+                    let [mains, inverter, battery] = totals(periods, from, now);
+                    let (on, off) = light_totals(&filled, from, now);
+                    let (with, without) = (mains + on, inverter + battery + off);
+                    let unknown = now.saturating_sub(from + with + without);
                     ui.label(label);
-                    for secs in sums {
+                    for secs in [with, without] {
                         ui.label(RichText::new(duration_text(secs as i64)).strong());
                     }
-                    let unknown = now.saturating_sub(from + sums.iter().sum::<u64>());
-                    ui.label(RichText::new(duration_text(unknown as i64)).color(theme::WEAK));
+                    for secs in [inverter, battery, unknown] {
+                        weak(ui, &duration_text(secs as i64));
+                    }
                     ui.end_row();
                 }
             });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for s in Source::ALL {
+                theme::lamp(ui, name(s), true, color(s));
+            }
+            if !lights.is_empty() {
+                for on in [true, false] {
+                    theme::lamp(ui, light_name(on), true, light_color(on));
+                }
+            }
+        });
+        ui.add_space(4.0);
 
         let first_day = (first as i64 + offset).div_euclid(DAY);
         for day in (first_day.max(today - DAYS + 1)..=today).rev() {
             let (from, to) = (start(day), start(day + 1));
             let (_, m, d) = civil_from_days(day);
             let [_, inverter, battery] = totals(periods, from, to);
+            let out = inverter + battery + light_totals(&filled, from, to).1;
             ui.horizontal(|ui| {
                 let label = format!("{} {d:02}.{m:02}", WEEKDAYS[weekday(day)]);
                 ui.add_sized(
@@ -142,8 +214,7 @@ pub fn card(ui: &mut egui::Ui, periods: &[Period], schedule: &Schedule, now: u64
                 );
                 let width = (ui.available_width() - 190.0).max(120.0);
                 let plan = schedule.days.get(&day);
-                strip(ui, periods, plan, (from, to), offset, width);
-                let out = inverter + battery;
+                strip(ui, periods, &filled, plan, (from, to), offset, width);
                 ui.label(if out == 0 {
                     RichText::new("світло було").color(theme::WEAK)
                 } else {
@@ -153,7 +224,7 @@ pub fn card(ui: &mut egui::Ui, periods: &[Period], schedule: &Schedule, now: u64
         }
         ui.label(
             RichText::new(
-                "Смуга — доба від 00:00 до 24:00. Сіре — ПК або служба не працювали, тож що було зі світлом, невідомо. Темна риска знизу — відключення за графіком.",
+                "Смуга — доба від 00:00 до 24:00. Бліде — за даними каналу, коли ПК був вимкнений; канал може помилятися. Сіре — невідомо. Темна риска знизу — відключення за графіком.",
             )
             .size(12.0)
             .color(theme::WEAK),
@@ -164,6 +235,7 @@ pub fn card(ui: &mut egui::Ui, periods: &[Period], schedule: &Schedule, now: u64
 fn strip(
     ui: &mut egui::Ui,
     periods: &[Period],
+    lights: &[Light],
     plan: Option<&Day>,
     (from, to): (u64, u64),
     offset: i64,
@@ -189,6 +261,11 @@ fn strip(
         let share = t.saturating_sub(from) as f32 / (to - from) as f32;
         rect.left() + share.min(1.0) * rect.width()
     };
+    let lights = || lights.iter().filter(|l| l.to > from && l.from < to);
+    for l in lights() {
+        let bar = Rect::from_min_max(pos2(x(l.from), rect.top()), pos2(x(l.to), rect.bottom()));
+        p.rect_filled(bar, 0.0, light_color(l.on));
+    }
     let shown = || periods.iter().filter(|p| p.to > from && p.from < to);
     // Short battery periods last, at least a pixel wide, so they stay visible.
     for source in Source::ALL {
@@ -210,16 +287,16 @@ fn strip(
         let hit = shown()
             .filter(|q| x(q.from) - 2.0 <= pos.x && pos.x <= x(q.to) + 2.0)
             .min_by_key(|q| q.to - q.from);
+        let line = |name: &str, from: u64, to: u64| {
+            let local = |t: u64| date_time((t as i64 + offset) as f64);
+            let lasted = duration_text((to - from) as i64);
+            format!("{name}: {} – {} ({lasted})", local(from), local(to))
+        };
         let mut lines = Vec::new();
         if let Some(q) = hit {
-            let local = |t: u64| date_time((t as i64 + offset) as f64);
-            lines.push(format!(
-                "{}: {} – {} ({})",
-                name(q.source),
-                local(q.from),
-                local(q.to),
-                duration_text((q.to - q.from) as i64)
-            ));
+            lines.push(line(name(q.source), q.from, q.to));
+        } else if let Some(l) = lights().find(|l| x(l.from) <= pos.x && pos.x <= x(l.to)) {
+            lines.push(line(light_name(l.on), l.from, l.to));
         }
         if let Some(d) = plan.filter(|d| !d.off.is_empty()) {
             let (group, off) = (&d.group, ranges_text(&d.off));

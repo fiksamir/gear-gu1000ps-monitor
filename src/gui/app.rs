@@ -37,6 +37,7 @@ const TELEGRAM_FEED_LEN: usize = 5;
 enum Tab {
     Status,
     Chart,
+    Power,
     Events,
     Settings,
     Log,
@@ -375,6 +376,7 @@ impl eframe::App for GuiApp {
                         &[
                             (Tab::Status, "🏠  Стан"),
                             (Tab::Chart, "📈  Графік"),
+                            (Tab::Power, "💡  Світло"),
                             (Tab::Events, "⚡  Події"),
                             (Tab::Settings, "⚙  Налаштування"),
                             (Tab::Log, "☰  Журнал"),
@@ -417,7 +419,13 @@ impl eframe::App for GuiApp {
                     egui::ScrollArea::vertical()
                         .id_salt("events")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| events_tab(ui, &view, &self.saved.outage_group));
+                        .show(ui, |ui| events_tab(ui, &view));
+                }
+                Tab::Power => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("power")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| supply::tab(ui, &view, &self.saved));
                 }
                 Tab::Log => log_tab(ui, &view),
             });
@@ -1202,7 +1210,8 @@ impl GuiApp {
             },
         );
 
-        theme::card(ui, "ГРАФІК ВІДКЛЮЧЕНЬ", |ui| {
+        theme::card(ui, "ВІДКЛЮЧЕННЯ СВІТЛА", |ui| {
+            ui.label("Графік для");
             let regions = schedule::REGIONS;
             let name = regions
                 .iter()
@@ -1234,7 +1243,21 @@ impl GuiApp {
             });
             ui.label(
                 RichText::new(
-                    "Графік показано на вкладці «Події». Служба бере його з GitHub (outage-data-ua) кожні 15 хв.",
+                    "Дані ДТЕК з GitHub (outage-data-ua), оновлюються кожні 15 хв.",
+                )
+                .color(theme::WEAK),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Telegram-канал");
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.outage_channel)
+                        .hint_text("напр. svitlobot_…")
+                        .desired_width(240.0),
+                );
+            });
+            ui.label(
+                RichText::new(
+                    "Публічний канал СвітлоБота («Світло зникло», «Світло зʼявилося»): показує, чи було світло, коли ПК вимкнений. Порожньо — не використовувати.",
                 )
                 .color(theme::WEAK),
             );
@@ -1327,6 +1350,7 @@ impl GuiApp {
                     telegram_notify: self.saved.telegram_notify,
                     outage_region: self.saved.outage_region.clone(),
                     outage_group: self.saved.outage_group.clone(),
+                    outage_channel: self.saved.outage_channel.clone(),
                     ..Config::default()
                 };
             }
@@ -1344,14 +1368,10 @@ impl GuiApp {
 }
 
 /// Power cuts and other notable events from the service log, newest first.
-fn events_tab(ui: &mut egui::Ui, view: &View, group: &str) {
+fn events_tab(ui: &mut egui::Ui, view: &View) {
     let now = snapshot::unix_now();
     let local_now = now as i64 + chart::utc_offset_secs(now);
     let (count, secs) = events::outages_since(&view.events, local_now - 30 * 86400);
-    if let Ok(history) = view.history.lock() {
-        supply::plan_card(ui, &view.schedule, group, now);
-        supply::card(ui, &history.supply, &view.schedule, now);
-    }
     theme::card(ui, "ЗА 30 ДНІВ", |ui| {
         ui.label(if count == 0 {
             "Відключень мережі не було.".to_string()

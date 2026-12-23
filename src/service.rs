@@ -77,6 +77,7 @@ fn run_service() -> windows_service::Result<()> {
         })
     };
     crate::schedule::spawn();
+    crate::channel::spawn();
     let monitor = Arc::new(Mutex::new(Monitor::new(cfg, bot)));
 
     let handler_monitor = Arc::clone(&monitor);

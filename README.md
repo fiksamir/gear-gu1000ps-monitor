@@ -126,12 +126,16 @@ target\release\gear-ups.exe install --disable-vendor
 - журнал: `C:\ProgramData\GearUps\gear-ups.log`;
 - поточний стан для вікна: `C:\ProgramData\GearUps\status.json`;
 - журнал живлення «мережа / інвертор / батарея»: `C:\ProgramData\GearUps\supply.csv`
-  (рядок на кожен період, зберігається назавжди; на вкладці «Події» з нього
+  (рядок на кожен період, зберігається назавжди; на вкладці «Світло» з нього
   підсумки й смуга на кожну добу)
 - графік планових відключень (група — у налаштуваннях, `outage_group`):
   `C:\ProgramData\GearUps\schedule.json`. Служба бере дані ДТЕК з
   [outage-data-ua](https://github.com/Baskerville42/outage-data-ua) кожні 15 хв
   і зберігає кожну добу; без вибраної групи запитів не робить;
+- фактичні відключення з публічного Telegram-каналу СвітлоБота
+  (`outage_channel`): `C:\ProgramData\GearUps\channel.json`. Служба читає
+  вебверсію каналу кожні 5 хв; ці дані лише заповнюють час, коли ПК був
+  вимкнений;
 - звична напруга зовнішнього інвертора: `C:\ProgramData\GearUps\inverter.json`
 - історія показників для графіка: `C:\ProgramData\GearUps\history.csv`
   (рядок на кожне опитування; при 4 МБ файл стає `history.csv.old`,
@@ -202,6 +206,7 @@ sc config upsSmartServer start= auto && sc start upsSmartServer
 | `battery_ah` | `7` | ємність блоку батареї, А·год: з неї вікно оцінює, на скільки вистачить заряду |
 | `outage_group` | `""` | група відключень, напр. `3.2` (порожня — графік не завантажувати) |
 | `outage_region` | `"kyiv-region"` | область: назва файлу в outage-data-ua |
+| `outage_channel` | `""` | публічний Telegram-канал про відключення (порожній — не читати) |
 | `telegram_token` | `""` | токен Telegram-бота від @BotFather (порожній — бота вимкнено) |
 | `telegram_notify` | `true` | надсилати сповіщення в прив'язаний чат |
 

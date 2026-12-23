@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::channel;
 use crate::schedule;
 use crate::winutil::{data_dir, log};
 
@@ -48,6 +49,8 @@ pub struct Config {
     /// the outage group, like "3.2" (empty = none).
     pub outage_region: String,
     pub outage_group: String,
+    /// Public Telegram channel that tells the actual power cuts (empty = none).
+    pub outage_channel: String,
 }
 
 /// A value kept out of the log: `Config` is logged with `{:?}`.
@@ -85,6 +88,7 @@ impl Default for Config {
             telegram_notify: true,
             outage_region: schedule::REGIONS[0].0.into(),
             outage_group: String::new(),
+            outage_channel: String::new(),
         }
     }
 }
@@ -149,6 +153,7 @@ impl Config {
         if !schedule::REGIONS.iter().any(|r| r.0 == self.outage_region) {
             self.outage_region = schedule::REGIONS[0].0.into();
         }
+        self.outage_channel = channel::clean_name(&self.outage_channel);
         self.telegram_token.0 = self.telegram_token.0.trim().to_string();
         self
     }

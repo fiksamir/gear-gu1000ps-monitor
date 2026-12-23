@@ -6,18 +6,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::Config;
 use crate::winutil::{data_dir, log};
 
 const REFRESH: Duration = Duration::from_secs(15 * 60);
-/// After a failure (no network yet at start, router without power).
-const RETRY: Duration = Duration::from_secs(2 * 60);
 const DAY_MIN: u32 = 24 * 60;
 
 /// Files of the source and what they cover.
@@ -196,40 +192,14 @@ fn refresh(region: &str, group: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Keeps `schedule.json` fresh while a group is set. On its own thread, so
-/// a slow network never holds up watching the UPS.
+/// Keeps `schedule.json` fresh while a group is set.
 pub fn spawn() {
-    thread::spawn(|| {
-        let mut current = (String::new(), String::new());
-        let mut next = Instant::now();
-        let mut failed = false;
-        loop {
-            // An unreadable file keeps the last known group.
-            if let Ok(Some(c)) = Config::read() {
-                let wanted = (c.outage_region, c.outage_group);
-                if wanted != current {
-                    current = wanted;
-                    next = Instant::now();
-                    failed = false;
-                }
-            }
-            let (region, group) = &current;
-            if !group.is_empty() && Instant::now() >= next {
-                let result = refresh(region, group);
-                next = Instant::now() + if result.is_ok() { REFRESH } else { RETRY };
-                match result {
-                    Ok(()) => failed = false,
-                    // Once per outage of the source, not every retry.
-                    Err(e) if !failed => {
-                        log(&format!("не вдалося оновити графік відключень: {e}"));
-                        failed = true;
-                    }
-                    Err(_) => {}
-                }
-            }
-            thread::sleep(Duration::from_secs(5));
-        }
-    });
+    crate::feed::spawn(
+        "графік відключень",
+        REFRESH,
+        |c| Some((c.outage_region, c.outage_group)).filter(|k| !k.1.is_empty()),
+        |(region, group)| refresh(region, group),
+    );
 }
 
 #[cfg(test)]
