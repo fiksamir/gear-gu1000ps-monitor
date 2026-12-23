@@ -51,6 +51,15 @@ pub struct Config {
     pub outage_group: String,
     /// Public Telegram channel that tells the actual power cuts (empty = none).
     pub outage_channel: String,
+    /// The separate inverter's battery, for the estimate of its charge:
+    /// capacity at 12 V (0 = none), the usual draw from it, and how long it
+    /// takes to charge from empty.
+    pub inverter_battery_ah: u32,
+    pub inverter_load_w: u32,
+    pub inverter_charge_hours: u32,
+    /// The charge last read off the battery's own app, and when (unix).
+    pub inverter_read_pct: u32,
+    pub inverter_read_at: u64,
 }
 
 /// A value kept out of the log: `Config` is logged with `{:?}`.
@@ -89,6 +98,11 @@ impl Default for Config {
             outage_region: schedule::REGIONS[0].0.into(),
             outage_group: String::new(),
             outage_channel: String::new(),
+            inverter_battery_ah: 0,
+            inverter_load_w: 300,
+            inverter_charge_hours: 6,
+            inverter_read_pct: 100,
+            inverter_read_at: 0,
         }
     }
 }
@@ -154,6 +168,10 @@ impl Config {
             self.outage_region = schedule::REGIONS[0].0.into();
         }
         self.outage_channel = channel::clean_name(&self.outage_channel);
+        self.inverter_battery_ah = self.inverter_battery_ah.min(5_000);
+        self.inverter_load_w = self.inverter_load_w.clamp(10, 10_000);
+        self.inverter_charge_hours = self.inverter_charge_hours.clamp(1, 48);
+        self.inverter_read_pct = self.inverter_read_pct.min(100);
         self.telegram_token.0 = self.telegram_token.0.trim().to_string();
         self
     }

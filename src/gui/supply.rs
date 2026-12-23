@@ -5,6 +5,7 @@ use eframe::egui::{self, pos2, Color32, Rect, RichText, Sense, Vec2};
 use gear_ups::channel::{fill, Light};
 use gear_ups::config::Config;
 use gear_ups::events::duration_text;
+use gear_ups::reserve::{Reserve, LOW_PCT};
 use gear_ups::schedule::{hm, Day, Range, Schedule};
 use gear_ups::snapshot::unix_now;
 use gear_ups::supply::{totals, Period, Source};
@@ -16,7 +17,8 @@ use crate::tray::Level;
 
 const DAY: i64 = 86_400;
 /// Days shown as strips.
-const DAYS: i64 = 30;
+const DAYS_SHORT: i64 = 7;
+const DAYS_LONG: i64 = 30;
 
 fn color(s: Source) -> Color32 {
     match s {
@@ -117,14 +119,14 @@ fn hour_cell(p: &egui::Painter, rect: Rect, first: Cell, second: Cell) {
 
 /// The plan as DTEK's table: a column per hour, a row per day.
 fn plan_table(ui: &mut egui::Ui, rows: &[(&str, i64, Option<&Day>)], minute: u32) {
-    const LABEL: f32 = 120.0;
     const HEAD: f32 = 24.0;
     const ROW: f32 = 34.0;
     let width = ui.available_width();
+    let label_width = if width < 700.0 { 108.0 } else { 120.0 };
     let height = HEAD + ROW * rows.len() as f32;
     let (all, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let p = ui.painter();
-    let left = all.left() + LABEL;
+    let left = all.left() + label_width;
     let hour = (all.right() - left) / 24.0;
     let line = egui::Stroke::new(1.0, theme::BORDER);
     let head = Rect::from_min_size(all.min, Vec2::new(width, HEAD));
@@ -202,6 +204,102 @@ fn plan_table(ui: &mut egui::Ui, rows: &[(&str, i64, Option<&Day>)], minute: u32
     p.vline(x, today, (2.0, Level::Alarm.color()));
 }
 
+/// Whether the plan has the power off now, and when that changes, as text.
+pub fn outlook(schedule: &Schedule, group: &str, now: u64) -> Option<(bool, Option<String>)> {
+    let local = now as i64 + utc_offset_secs(now);
+    let (today, minute) = (local.div_euclid(DAY), (local.rem_euclid(DAY) / 60) as u32);
+    schedule.days.get(&today).filter(|d| d.group == group)?;
+    let (off, change) = schedule.at(today, minute)?;
+    let when = change.map(|m| {
+        let left = duration_text((m - minute) as i64 * 60);
+        let day = if m >= 1440 { "завтра о " } else { "о " };
+        format!("{day}{} (через {left})", hm(m % 1440))
+    });
+    Some((off, when))
+}
+
+fn outlook_lamp(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
+    let Some((off, when)) = outlook(schedule, group, now) else {
+        return;
+    };
+    let text = match (off, when) {
+        (true, Some(w)) => format!("За графіком світла зараз немає, увімкнуть {w}"),
+        (true, None) => "За графіком світла зараз немає до кінця доби".into(),
+        (false, Some(w)) => format!("За графіком світло є, вимкнуть {w}"),
+        (false, None) => "За графіком світло є, вимкнень попереду немає".into(),
+    };
+    let color = if off { Level::Warn } else { Level::Ok }.color();
+    theme::lamp(ui, &text, true, color);
+}
+
+/// The short version for the main tab; true when the user wants the rest.
+pub fn status_card(ui: &mut egui::Ui, view: &View, cfg: &Config, reserve: Option<Reserve>) -> bool {
+    let now = unix_now();
+    let group = &cfg.outage_group;
+    theme::card(ui, "СВІТЛО", |ui| {
+        let offset = utc_offset_secs(now);
+        let local = now as i64 + offset;
+        let (today, minute) = (local.div_euclid(DAY), (local.rem_euclid(DAY) / 60) as u32);
+        outlook_lamp(ui, &view.schedule, group, now);
+        let plan = view.schedule.days.get(&today).filter(|d| d.group == *group);
+        if plan.is_some() {
+            plan_table(ui, &[("Сьогодні", today, plan)], minute);
+            ui.add_space(4.0);
+        }
+        if let Ok(history) = view.history.lock() {
+            let start = |days: i64| ((today - days + 1) * DAY - offset).max(0) as u64;
+            let filled = fill(&history.supply, channel_lights(view, cfg), start(7), now);
+            let out = |days: i64| {
+                let from = start(days);
+                let [_, inverter, battery] = totals(&history.supply, from, now);
+                let secs = inverter + battery + light_totals(&filled, from, now).1;
+                duration_text(secs as i64)
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Без світла сьогодні");
+                ui.label(RichText::new(out(1)).strong());
+                ui.label("· за 7 днів");
+                ui.label(RichText::new(out(7)).strong());
+            });
+        }
+        if let Some(r) = reserve {
+            let color = match r.pct {
+                p if p < LOW_PCT => Level::Alarm,
+                p if p < 50.0 => Level::Warn,
+                _ => Level::Ok,
+            }
+            .color();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Акумулятор інвертора");
+                ui.label(
+                    RichText::new(format!("~{:.0} %", r.pct))
+                        .strong()
+                        .color(color),
+                );
+                ui.label("· вистачить приблизно на");
+                ui.label(RichText::new(duration_text(r.minutes as i64 * 60)).strong());
+            });
+            let size = Vec2::new(ui.available_width(), 6.0);
+            let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(bar, 3.0, theme::BORDER);
+            let mut full = bar;
+            full.set_width(bar.width() * r.pct / 100.0);
+            ui.painter().rect_filled(full, 3.0, color);
+            ui.add_space(4.0);
+        }
+        ui.button("Докладніше").clicked()
+    })
+}
+
+/// What the channel says, unless it was turned off in the settings.
+pub fn channel_lights<'a>(view: &'a View, cfg: &Config) -> &'a [Light] {
+    if cfg.outage_channel.is_empty() {
+        &[]
+    } else {
+        &view.lights
+    }
+}
+
 /// Planned cuts for today and tomorrow and what comes next.
 fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
     if group.is_empty() {
@@ -215,22 +313,7 @@ fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
             let (today, minute) = (local.div_euclid(DAY), (local.rem_euclid(DAY) / 60) as u32);
             // Days saved for the previous group do not count.
             let known = |day: i64| schedule.days.get(&day).filter(|d| d.group == group);
-            let next = known(today).and_then(|_| schedule.at(today, minute));
-            if let Some((off, change)) = next {
-                let when = change.map(|m| {
-                    let left = duration_text((m - minute) as i64 * 60);
-                    let day = if m > 1440 { "завтра о " } else { "о " };
-                    format!("{day}{} (через {left})", hm(m))
-                });
-                let text = match (off, when) {
-                    (true, Some(w)) => format!("За графіком світла зараз немає, увімкнуть {w}"),
-                    (true, None) => "За графіком світла зараз немає до кінця доби".into(),
-                    (false, Some(w)) => format!("За графіком світло є, вимкнуть {w}"),
-                    (false, None) => "За графіком світло є, вимкнень попереду немає".into(),
-                };
-                let color = if off { Level::Warn } else { Level::Ok }.color();
-                theme::lamp(ui, &text, true, color);
-            }
+            outlook_lamp(ui, schedule, group, now);
             ui.add_space(4.0);
             plan_table(
                 ui,
@@ -277,11 +360,7 @@ fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
 pub fn tab(ui: &mut egui::Ui, view: &View, cfg: &Config) {
     let now = unix_now();
     plan_card(ui, &view.schedule, &cfg.outage_group, now);
-    let lights: &[Light] = if cfg.outage_channel.is_empty() {
-        &[]
-    } else {
-        &view.lights
-    };
+    let lights = channel_lights(view, cfg);
     if let Ok(history) = view.history.lock() {
         card(ui, &history.supply, lights, &view.schedule, now);
     }
@@ -375,7 +454,10 @@ fn card(ui: &mut egui::Ui, periods: &[Period], lights: &[Light], schedule: &Sche
         ui.add_space(4.0);
 
         let first_day = (first as i64 + offset).div_euclid(DAY);
-        for day in (first_day.max(today - DAYS + 1)..=today).rev() {
+        let id = ui.id().with("all_days");
+        let long = ui.data(|d| d.get_temp(id).unwrap_or(false));
+        let days = if long { DAYS_LONG } else { DAYS_SHORT };
+        for day in (first_day.max(today - days + 1)..=today).rev() {
             let (from, to) = (start(day), start(day + 1));
             let (_, m, d) = civil_from_days(day);
             let [_, inverter, battery] = totals(periods, from, to);
@@ -395,6 +477,14 @@ fn card(ui: &mut egui::Ui, periods: &[Period], lights: &[Light], schedule: &Sche
                     RichText::new(format!("без світла {}", duration_text(out as i64)))
                 });
             });
+        }
+        let other = if long {
+            "Показати 7 діб"
+        } else {
+            "Показати 30 діб"
+        };
+        if ui.button(other).clicked() {
+            ui.data_mut(|d| d.insert_temp(id, !long));
         }
         ui.label(
             RichText::new(

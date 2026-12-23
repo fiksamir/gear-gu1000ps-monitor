@@ -10,6 +10,7 @@ use gear_ups::battery::{self, runtime_text};
 use gear_ups::config::{Config, Secret};
 use gear_ups::events::{self, Kind as EventKind};
 use gear_ups::protocol::{self, Status};
+use gear_ups::reserve::{self, Reserve};
 use gear_ups::schedule;
 use gear_ups::snapshot;
 use gear_ups::telegram::BotState;
@@ -40,7 +41,6 @@ enum Tab {
     Power,
     Events,
     Settings,
-    Log,
 }
 
 pub struct GuiApp {
@@ -67,6 +67,11 @@ pub struct GuiApp {
     /// The result message on screen and when it first appeared.
     outcome_since: Option<(Result<String, String>, Instant)>,
     show_about: bool,
+    /// The Events tab shows the whole service log.
+    full_log: bool,
+    /// The inverter battery's charge being entered, once touched.
+    bms_pct: Option<f64>,
+    bms_msg: Option<Result<String, String>>,
     about_icon: Option<egui::TextureHandle>,
     update: Arc<Mutex<backend::UpdateState>>,
 }
@@ -83,6 +88,8 @@ struct Summary {
     shutting_down: bool,
     /// On mains, but the input looks fed by a separate battery inverter.
     inverter: bool,
+    /// The estimated charge of that inverter's battery.
+    reserve: Option<Reserve>,
 }
 
 impl GuiApp {
@@ -120,6 +127,9 @@ impl GuiApp {
             beeper_outcome: Outcome::default(),
             outcome_since: None,
             show_about: false,
+            full_log: false,
+            bms_pct: None,
+            bms_msg: None,
             update: Default::default(),
             about_icon: None,
         }
@@ -153,6 +163,7 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
         counted: None,
         shutting_down: false,
         inverter: false,
+        reserve: None,
     };
     match &v.direct {
         Some(Ok((st, nominal))) => {
@@ -161,6 +172,10 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
         }
         Some(Err(e)) => s.detail = format!("ДБЖ: {e}"),
         None => {}
+    }
+    if let Ok(history) = v.history.lock() {
+        let lights = supply::channel_lights(v, cfg);
+        s.reserve = reserve::estimate(cfg, &history.supply, lights, snapshot::unix_now());
     }
     match v.service {
         SvcState::NotInstalled => {
@@ -253,18 +268,36 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
         s.detail = "Вимкнення за командою з Telegram. Скасувати: /cancel у чаті з ботом.".into();
     } else {
         s.level = Level::Ok;
+        let outlook = supply::outlook(&v.schedule, &cfg.outage_group, snapshot::unix_now());
         if let Some(since) = snap.inverter_since_unix {
             s.inverter = true;
             s.title = "Схоже, живлення від інвертора".into();
+            let lasted = snapshot::unix_now().saturating_sub(since);
+            let plan = match outlook {
+                Some((true, Some(when))) => format!(" За графіком світло ввімкнуть {when}."),
+                Some((false, _)) => " За графіком світло мало б бути.".into(),
+                _ => String::new(),
+            };
             s.detail = format!(
-                "Вхідна напруга вже {} тримається рівно {:.0} В, як від інвертора, а не від мережі. \
-                 ПК захищено.",
-                events::duration_text(snapshot::unix_now().saturating_sub(since) as i64),
-                st.input_v
+                "Вже {}. ПК захищено.{plan}",
+                events::duration_text(lasted as i64)
             );
+            if let Some(r) = s.reserve {
+                let left = events::duration_text(r.minutes as i64 * 60);
+                s.detail += &format!(" Акумулятора вистачить приблизно на {left}.");
+                if r.low() {
+                    s.level = Level::Alarm;
+                    s.title = format!("Акумулятор інвертора розряджається: ~{:.0} %", r.pct);
+                }
+            }
         } else {
             s.title = "Живлення від мережі".into();
-            s.detail = "ПК захищено.".into();
+            s.detail = match outlook {
+                Some((false, Some(when))) => {
+                    format!("ПК захищено. За графіком світло вимкнуть {when}.")
+                }
+                _ => "ПК захищено.".into(),
+            };
         }
     }
     if cfg.temp_alarm_c > 0 && st.temp_c >= cfg.temp_alarm_c as f32 {
@@ -279,6 +312,10 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
         } else {
             s.detail = format!("{} {hot}", s.detail);
         }
+    }
+    // Not trouble, but not mains either: orange, unless something is worse.
+    if s.inverter && s.level == Level::Ok {
+        s.level = Level::Warn;
     }
     s.status = Some(st);
     s
@@ -324,7 +361,9 @@ impl eframe::App for GuiApp {
         // starts; not for service/USB start-up states, which happen every boot.
         // A secondary monitor may not be on the UPS and go dark, so the
         // window moves to the primary one first.
+        let inverter_low = summary.inverter && summary.reserve.is_some_and(Reserve::low);
         let alarm = summary.shutting_down
+            || inverter_low
             || summary.status.as_ref().is_some_and(|s| {
                 s.on_battery() || s.battery_low() || s.ups_failed() || s.shutdown_active()
             });
@@ -375,11 +414,10 @@ impl eframe::App for GuiApp {
                         &mut self.tab,
                         &[
                             (Tab::Status, "🏠  Стан"),
-                            (Tab::Chart, "📈  Графік"),
+                            (Tab::Chart, "📈  Показники"),
                             (Tab::Power, "💡  Світло"),
                             (Tab::Events, "⚡  Події"),
                             (Tab::Settings, "⚙  Налаштування"),
-                            (Tab::Log, "☰  Журнал"),
                         ],
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -414,12 +452,30 @@ impl eframe::App for GuiApp {
                         );
                     }
                 }
-                Tab::Settings => self.settings_tab(ui, &ctx, summary.status.as_ref()),
+                Tab::Settings => self.settings_tab(ui, &ctx, &view, &summary),
                 Tab::Events => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("events")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| events_tab(ui, &view));
+                    ui.horizontal(|ui| {
+                        theme::segmented(
+                            ui,
+                            &mut self.full_log,
+                            &[(false, "Головне"), (true, "Повний журнал служби")],
+                        );
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.with_layout(right, |ui| {
+                            if ui.button("Відкрити папку").clicked() {
+                                backend::open_data_dir();
+                            }
+                        });
+                    });
+                    ui.add_space(theme::GAP);
+                    if self.full_log {
+                        log_tab(ui, &view);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("events")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| events_tab(ui, &view));
+                    }
                 }
                 Tab::Power => {
                     egui::ScrollArea::vertical()
@@ -427,7 +483,6 @@ impl eframe::App for GuiApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| supply::tab(ui, &view, &self.saved));
                 }
-                Tab::Log => log_tab(ui, &view),
             });
 
         if self.confirm_test {
@@ -460,13 +515,15 @@ impl GuiApp {
                     });
                     self.telegram_feed(left, view);
                     self.tiles(right, st, summary);
-                    self.controls(right, ctx, view, summary);
+                    self.urgent_actions(right, ctx, view, summary);
+                    self.light_card(right, view, summary.reserve);
                 });
-                return;
             }
             Some(st) => {
                 self.diagram_card(ui, ctx, view, st, summary);
                 self.tiles(ui, st, summary);
+                self.urgent_actions(ui, ctx, view, summary);
+                self.light_card(ui, view, summary.reserve);
                 theme::card(ui, "ІНДИКАТОРИ", |ui| diagram::indicators(ui, st));
                 self.telegram_feed(ui, view);
             }
@@ -474,9 +531,16 @@ impl GuiApp {
                 theme::card(ui, "", |ui| {
                     ui.label(RichText::new("Немає даних від ДБЖ.").color(theme::WEAK));
                 });
+                self.urgent_actions(ui, ctx, view, summary);
+                self.light_card(ui, view, summary.reserve);
             }
         }
-        self.controls(ui, ctx, view, summary);
+    }
+
+    fn light_card(&mut self, ui: &mut egui::Ui, view: &View, reserve: Option<Reserve>) {
+        if supply::status_card(ui, view, &self.saved, reserve) {
+            self.tab = Tab::Power;
+        }
     }
 
     /// The bot's state and its latest commands, picked out of the service log.
@@ -555,53 +619,160 @@ impl GuiApp {
         });
     }
 
-    /// Service and UPS control cards, and the result of the last action.
-    fn controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, view: &View, summary: &Summary) {
-        ui.columns(2, |cols| {
-            theme::card(&mut cols[0], "СЛУЖБА GEARUPS", |ui| {
-                let (text, color) = match view.service {
-                    SvcState::Running => ("Працює", Level::Ok.color()),
-                    SvcState::Stopped => ("Зупинена", Level::Alarm.color()),
-                    SvcState::Pending => ("Змінює стан…", Level::Warn.color()),
-                    SvcState::NotInstalled => ("Не встановлена", Level::Alarm.color()),
-                    SvcState::Unknown => ("Невідомо", Level::Off.color()),
-                };
-                theme::lamp(ui, text, true, color);
-                if view.service == SvcState::Stopped
-                    && ui
-                        .add(theme::primary("Запустити службу…", theme::ACCENT))
-                        .clicked()
-                {
-                    self.set_outcome(backend::start_service());
+    /// On the main tab only what needs doing right now: the service is not
+    /// running, or the UPS is about to go off. The rest is in the settings.
+    fn urgent_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        view: &View,
+        summary: &Summary,
+    ) {
+        let pending = summary
+            .status
+            .as_ref()
+            .is_some_and(|s| s.shutdown_active());
+        let service_down = !matches!(view.service, SvcState::Running | SvcState::Pending);
+        if service_down {
+            theme::card(ui, "СЛУЖБА GEARUPS", |ui| self.service_buttons(ui, view));
+        }
+        if pending {
+            theme::card(ui, "КЕРУВАННЯ ДБЖ", |ui| self.cancel_button(ui, ctx, true));
+        }
+        if service_down || pending {
+            self.show_outcome(ui, ctx);
+        }
+    }
+
+    /// What the estimate of the inverter battery's charge is based on. Saved
+    /// by the form's button, except the reading, which counts from its moment.
+    fn inverter_card(&mut self, ui: &mut egui::Ui, reserve: Option<Reserve>) {
+        theme::card(ui, "АКУМУЛЯТОР ІНВЕРТОРА", |ui| {
+            let f = &mut self.form;
+            let mut row = |label: &str, id: &str, value: &mut u32, (lo, hi, step), unit: &str| {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let mut v = *value as f64;
+                    if theme::stepper(ui, id, &mut v, lo, hi, step, 0, unit) {
+                        *value = v as u32;
+                    }
+                });
+            };
+            let ah = &mut f.inverter_battery_ah;
+            row("Ємність (12 В)", "inv_ah", ah, (0.0, 5_000.0, 10.0), "А·год");
+            let watts = &mut f.inverter_load_w;
+            row("Середнє споживання", "inv_w", watts, (10.0, 10_000.0, 10.0), "Вт");
+            let hours = &mut f.inverter_charge_hours;
+            row("Повністю заряджається за", "inv_h", hours, (1.0, 48.0, 1.0), "год");
+            let weak = |text: &str| RichText::new(text).color(theme::WEAK);
+            ui.label(weak(
+                "Загальна ємність усіх акумуляторів; 0 — не показувати. Зберігається кнопкою «Зберегти».",
+            ));
+            let Some(reserve) = reserve else {
+                return;
+            };
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Заряд за застосунком BMS");
+                let mut pct = self.bms_pct.unwrap_or(reserve.pct.round() as f64);
+                if theme::stepper(ui, "inv_pct", &mut pct, 0.0, 100.0, 1.0, 0, "%") {
+                    self.bms_pct = Some(pct);
                 }
-                let install_label = if view.service == SvcState::NotInstalled {
-                    "Встановити службу…"
-                } else {
-                    "Перевстановити / оновити…"
-                };
-                if ui
-                    .button(install_label)
-                    .on_hover_text("Потрібні права адміністратора")
-                    .clicked()
-                {
-                    self.set_outcome(backend::install_service());
+                if ui.button("Уточнити").clicked() {
+                    let mut saved = self.saved.clone();
+                    saved.inverter_read_pct = pct as u32;
+                    saved.inverter_read_at = snapshot::unix_now();
+                    self.bms_msg = Some(match saved.save() {
+                        Ok(()) => {
+                            self.form.inverter_read_pct = saved.inverter_read_pct;
+                            self.form.inverter_read_at = saved.inverter_read_at;
+                            self.saved = saved;
+                            self.bms_pct = None;
+                            Ok("Прийнято, далі рахуємо від цього значення.".into())
+                        }
+                        Err(e) => Err(format!("Не вдалося зберегти: {e}")),
+                    });
                 }
             });
-            theme::card(&mut cols[1], "КЕРУВАННЯ ДБЖ", |ui| {
-                let pending = summary.status.as_ref().is_some_and(|s| s.shutdown_active());
-                let cancel = if pending {
-                    theme::primary("Скасувати вимкнення ДБЖ", Level::Alarm.color())
-                } else {
-                    egui::Button::new("Скасувати вимкнення ДБЖ")
-                };
-                if ui.add(cancel).clicked() {
-                    backend::cancel_ups_shutdown(&self.outcome, ctx);
-                }
+            match &self.bms_msg {
+                Some(Ok(m)) => ui.label(RichText::new(m).color(Level::Ok.color())),
+                Some(Err(e)) => ui.label(RichText::new(e).color(Level::Alarm.color())),
+                None => ui.label(weak(
+                    "Це оцінка за тривалістю відключень. Час від часу звіряйте її із застосунком.",
+                )),
+            };
+        });
+    }
+
+    /// Service and UPS maintenance, on the settings tab.
+    fn service_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        view: &View,
+        summary: &Summary,
+    ) {
+        theme::card(ui, "СЛУЖБА І ДБЖ", |ui| {
+            self.service_buttons(ui, view);
+            ui.add_space(4.0);
+            let pending = summary
+                .status
+                .as_ref()
+                .is_some_and(|s| s.shutdown_active());
+            ui.horizontal_wrapped(|ui| {
+                self.cancel_button(ui, ctx, pending);
                 if ui.button("Перевірити вимкнення ДБЖ…").clicked() {
                     self.confirm_test = true;
                 }
             });
+            self.show_outcome(ui, ctx);
         });
+    }
+
+    fn cancel_button(&self, ui: &mut egui::Ui, ctx: &egui::Context, pending: bool) {
+        let text = "Скасувати вимкнення ДБЖ";
+        let button = if pending {
+            theme::primary(text, Level::Alarm.color())
+        } else {
+            egui::Button::new(text)
+        };
+        if ui.add(button).clicked() {
+            backend::cancel_ups_shutdown(&self.outcome, ctx);
+        }
+    }
+
+    fn service_buttons(&self, ui: &mut egui::Ui, view: &View) {
+        let (text, color) = match view.service {
+            SvcState::Running => ("Служба працює", Level::Ok.color()),
+            SvcState::Stopped => ("Службу зупинено", Level::Alarm.color()),
+            SvcState::Pending => ("Служба змінює стан…", Level::Warn.color()),
+            SvcState::NotInstalled => ("Службу не встановлено", Level::Alarm.color()),
+            SvcState::Unknown => ("Стан служби невідомий", Level::Off.color()),
+        };
+        theme::lamp(ui, text, true, color);
+        if view.service == SvcState::Stopped
+            && ui
+                .add(theme::primary("Запустити службу…", theme::ACCENT))
+                .clicked()
+        {
+            self.set_outcome(backend::start_service());
+        }
+        let install_label = if view.service == SvcState::NotInstalled {
+            "Встановити службу…"
+        } else {
+            "Перевстановити / оновити службу…"
+        };
+        if ui
+            .button(install_label)
+            .on_hover_text("Потрібні права адміністратора")
+            .clicked()
+        {
+            self.set_outcome(backend::install_service());
+        }
+    }
+
+    /// The result of the last action, for a while.
+    fn show_outcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if let Some(result) = self.outcome.lock().ok().and_then(|o| o.clone()) {
             let now = Instant::now();
             let since = match &self.outcome_since {
@@ -926,7 +1097,14 @@ impl GuiApp {
         }
     }
 
-    fn settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, status: Option<&Status>) {
+    fn settings_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        view: &View,
+        summary: &Summary,
+    ) {
+        let status = summary.status.as_ref();
         egui::ScrollArea::vertical()
             .id_salt("settings")
             .auto_shrink([false, false])
@@ -937,11 +1115,15 @@ impl GuiApp {
                         self.settings_form(&mut left[0]);
                         self.beeper_card(&mut right[0], ctx, status);
                         self.telegram_card(&mut right[0]);
+                        self.inverter_card(&mut right[0], summary.reserve);
+                        self.service_card(&mut right[0], ctx, view, summary);
                     });
                 } else {
                     self.settings_form(ui);
                     self.beeper_card(ui, ctx, status);
                     self.telegram_card(ui);
+                    self.inverter_card(ui, summary.reserve);
+                    self.service_card(ui, ctx, view, summary);
                 }
             });
     }
@@ -1303,9 +1485,9 @@ impl GuiApp {
             );
             let note = match learned {
                 Some((ah, on)) => format!(
-                    "Реальна ємність за розрядом {on}: ≈{ah:.1} А·год, з неї рахується час роботи.                      Програма уточнює її щоразу, коли батарея розряджається до сигналу ДБЖ про низький заряд.                      Після заміни батареї змініть число вище, і уточнення почнеться заново."
+                    "Реальна ємність за розрядом {on}: ≈{ah:.1} А·год, з неї рахується час роботи. Програма уточнює її щоразу, коли батарея розряджається до сигналу ДБЖ про низький заряд. Після заміни батареї змініть число вище, і уточнення почнеться заново."
                 ),
-                None => "Програма уточнить реальну ємність, коли батарея вперше розрядиться                          до сигналу ДБЖ про низький заряд."
+                None => "Програма уточнить реальну ємність, коли батарея вперше розрядиться до сигналу ДБЖ про низький заряд."
                     .into(),
             };
             ui.label(RichText::new(note).color(theme::WEAK));
@@ -1331,7 +1513,7 @@ impl GuiApp {
                         Ok("Збережено. Служба застосує налаштування протягом кількох секунд.".into())
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(
-                        "Немає прав на запис config.toml. На вкладці «Стан» натисніть «Перевстановити / оновити службу…»: \
+                        "Немає прав на запис config.toml. У картці «Служба і ДБЖ» натисніть «Перевстановити / оновити службу…»: \
                          це надасть права."
                             .into(),
                     ),
@@ -1351,6 +1533,11 @@ impl GuiApp {
                     outage_region: self.saved.outage_region.clone(),
                     outage_group: self.saved.outage_group.clone(),
                     outage_channel: self.saved.outage_channel.clone(),
+                    inverter_battery_ah: self.saved.inverter_battery_ah,
+                    inverter_load_w: self.saved.inverter_load_w,
+                    inverter_charge_hours: self.saved.inverter_charge_hours,
+                    inverter_read_pct: self.saved.inverter_read_pct,
+                    inverter_read_at: self.saved.inverter_read_at,
                     ..Config::default()
                 };
             }
@@ -1371,15 +1558,12 @@ impl GuiApp {
 fn events_tab(ui: &mut egui::Ui, view: &View) {
     let now = snapshot::unix_now();
     let local_now = now as i64 + chart::utc_offset_secs(now);
-    let (count, secs) = events::outages_since(&view.events, local_now - 30 * 86400);
+    let (count, _) = events::outages_since(&view.events, local_now - 30 * 86400);
     theme::card(ui, "ЗА 30 ДНІВ", |ui| {
         ui.label(if count == 0 {
             "Відключень мережі не було.".to_string()
         } else {
-            format!(
-                "Відключень мережі: {count}, від батареї загалом {}.",
-                events::duration_text(secs)
-            )
+            format!("Відключень мережі: {count}. Скільки не було світла — на вкладці «Світло».")
         });
     });
     theme::card(ui, "ПОДІЇ", |ui| {
@@ -1411,15 +1595,6 @@ fn events_tab(ui: &mut egui::Ui, view: &View) {
 }
 
 fn log_tab(ui: &mut egui::Ui, view: &View) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Журнал служби").size(16.0).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Відкрити папку").clicked() {
-                backend::open_data_dir();
-            }
-        });
-    });
-    ui.add_space(4.0);
     egui::Frame::new()
         .fill(theme::CARD)
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
