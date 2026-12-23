@@ -277,7 +277,20 @@ pub fn status_card(ui: &mut egui::Ui, view: &View, cfg: &Config, reserve: Option
                         .strong()
                         .color(color),
                 );
-                ui.label("· вистачить приблизно на");
+                match r.full_in {
+                    Some(0) => {
+                        ui.label("· заряджено");
+                    }
+                    Some(minutes) => {
+                        let left = duration_text(minutes as i64 * 60);
+                        ui.label(RichText::new("· заряджається").color(Level::Ok.color()));
+                        ui.label(format!("· повний приблизно через {left}"));
+                    }
+                    None => {}
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Вистачить приблизно на");
                 ui.label(RichText::new(duration_text(r.minutes as i64 * 60)).strong());
                 ui.label(format!("за споживання ~{} Вт", r.total_w))
                     .on_hover_text(format!(

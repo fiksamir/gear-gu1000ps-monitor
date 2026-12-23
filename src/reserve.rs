@@ -18,6 +18,8 @@ const BATTERY_V: f32 = 12.8;
 pub const HORIZON_SECS: u64 = 7 * 86_400;
 /// The load jumps every second; what is left is told from its mean over this.
 pub const RECENT_SECS: u64 = 300;
+/// The supply is known now if it was seen this recently.
+const FRESH_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reserve {
@@ -28,6 +30,8 @@ pub struct Reserve {
     pub ups_w: u32,
     /// The same with the other consumers.
     pub total_w: u32,
+    /// Minutes until full, while it charges: the UPS is on the mains.
+    pub full_in: Option<u32>,
 }
 
 /// The load of the UPS, oldest first.
@@ -120,12 +124,16 @@ pub fn estimate(
     });
     let ups_w = loads.now_pct(now) * w_per_pct;
     let total_w = ups_w + other_w;
+    let charging = periods
+        .last()
+        .is_some_and(|p| p.source == Source::Mains && p.to + FRESH_SECS >= now);
     Some(Reserve {
         pct,
         // At least something is always on; keeps the time finite.
         minutes: (pct / 100.0 * capacity_ws / total_w.max(10.0) / 60.0) as u32,
         ups_w: ups_w.round() as u32,
         total_w: total_w.round() as u32,
+        full_in: charging.then(|| ((100.0 - pct) / 100.0 * recharge_secs / 60.0).round() as u32),
     })
 }
 
@@ -231,6 +239,21 @@ mod tests {
         assert!((r.pct - 40.0).abs() < 0.1);
         assert_eq!((r.ups_w, r.total_w), (384, 512));
         assert!((59..=60).contains(&r.minutes));
+    }
+
+    #[test]
+    fn charges_on_the_mains() {
+        // Off for 4 hours, then 1 of the 5 hours that charging takes.
+        let mut periods = vec![period(-5, -1, Source::Inverter), period(-1, 0, Source::Mains)];
+        let r = estimate(&cfg(), &periods, &[], &IDLE, T).unwrap();
+        assert!((r.pct - 80.0).abs() < 0.1);
+        assert_eq!(r.full_in, Some(60));
+        // The PC was off since: unknown.
+        let later = estimate(&cfg(), &periods, &[], &IDLE, T + 3_600).unwrap();
+        assert_eq!(later.full_in, None);
+        periods.push(period(0, 1, Source::Inverter));
+        let off = estimate(&cfg(), &periods, &[], &IDLE, T + 3_600).unwrap();
+        assert_eq!(off.full_in, None);
     }
 
     #[test]

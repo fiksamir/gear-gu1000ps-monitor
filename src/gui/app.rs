@@ -303,6 +303,9 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
                 }
                 _ => "ПК захищено.".into(),
             };
+            if let Some(r) = s.reserve.filter(|r| r.full_in.is_some_and(|m| m > 0)) {
+                s.detail += &format!(" Акумулятор інвертора заряджається: ~{:.0} %.", r.pct);
+            }
         }
     }
     if cfg.temp_alarm_c > 0 && st.temp_c >= cfg.temp_alarm_c as f32 {
