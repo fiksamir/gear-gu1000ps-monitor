@@ -14,14 +14,16 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::battery::{self, Gauge};
+use crate::channel::Channel;
 use crate::config::{self, Config};
 use crate::events;
 use crate::hid::Ups;
 use crate::history;
 use crate::inverter;
 use crate::protocol::{self, Ratings, Status};
+use crate::reserve;
 use crate::snapshot::{self, Snapshot};
-use crate::supply::{Journal, Tracker};
+use crate::supply::{self, Journal, Tracker};
 use crate::telegram::{self, Note, Remote};
 use crate::winutil::{self, log, ShutdownKind};
 
@@ -200,6 +202,10 @@ struct Monitor {
     journal: Journal,
     /// The inverter's usual voltage as saved in its file.
     usual_v: Option<i32>,
+    /// The inverter battery's low charge was reported, and when it was last
+    /// estimated.
+    reserve_low: bool,
+    reserve_at: Option<Instant>,
     raw_changed_at: Instant,
     frozen: bool,
     hot: bool,
@@ -212,6 +218,9 @@ struct Monitor {
     /// mains returns (a low battery still shuts down).
     timeout_cancelled: bool,
 }
+
+/// How often the inverter battery's charge is estimated.
+const RESERVE_EVERY: Duration = Duration::from_secs(60);
 
 /// Mains voltage and load jitter every few seconds, so a Q1 line that stays
 /// byte-for-byte identical this long means the USB bridge has hung.
@@ -249,6 +258,8 @@ impl Monitor {
             supply: recent_supply(),
             journal: Journal::open(),
             usual_v: inverter::load_usual(),
+            reserve_low: false,
+            reserve_at: None,
             raw_changed_at: Instant::now(),
             frozen: false,
             hot: false,
@@ -388,6 +399,7 @@ impl Monitor {
             // from on_power_down with the last known status.
             let mut sample = history::Sample::from_status(snapshot::unix_now(), &s);
             self.track_supply(&sample);
+            self.watch_reserve();
             // After handle(), so the gauge has counted this poll.
             self.handle(s);
             sample.counted_pct = self.counted_charge();
@@ -395,6 +407,39 @@ impl Monitor {
             self.archiver.push(sample);
         }
         self.publish();
+    }
+
+    /// Warns once when the inverter's battery is estimated to run low.
+    fn watch_reserve(&mut self) {
+        if self.cfg.inverter_battery_ah == 0
+            || self.supply.detector.since().is_none()
+            || self.reserve_at.is_some_and(|t| t.elapsed() < RESERVE_EVERY)
+        {
+            return;
+        }
+        self.reserve_at = Some(Instant::now());
+        let periods = supply::merge(&supply::load(), self.supply.periods());
+        let lights = Channel::load()
+            .filter(|c| c.name == self.cfg.outage_channel)
+            .map(|c| c.lights())
+            .unwrap_or_default();
+        let now = snapshot::unix_now();
+        let Some(r) = reserve::estimate(&self.cfg, &periods, &lights, now) else {
+            return;
+        };
+        if r.low() && !self.reserve_low {
+            let left = events::duration_text(r.minutes as i64 * 60);
+            let text = format!(
+                "акумулятор інвертора розряджається: ~{:.0} %, вистачить приблизно на {left}",
+                r.pct
+            );
+            log(&text);
+            self.notify(Note::new(format!("🪫 Увага: {text}.")));
+            self.reserve_low = true;
+        } else if r.pct >= reserve::LOW_PCT + 5.0 {
+            // Charged again, or corrected by a reading from its app.
+            self.reserve_low = false;
+        }
     }
 
     /// Saves finished supply periods and the inverter's usual voltage.
