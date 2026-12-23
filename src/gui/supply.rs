@@ -16,7 +16,7 @@ use crate::tray::Level;
 
 const DAY: i64 = 86_400;
 /// Days shown as strips.
-const DAYS: i64 = 14;
+const DAYS: i64 = 30;
 
 fn color(s: Source) -> Color32 {
     match s {
@@ -40,6 +40,166 @@ fn ranges_text(ranges: &[Range]) -> String {
         .map(|&(a, b)| format!("{}–{}", hm(a), hm(b)))
         .collect();
     texts.join(",  ")
+}
+
+/// Half an hour of the plan.
+#[derive(Clone, Copy, PartialEq)]
+enum Cell {
+    On,
+    Off,
+    Maybe,
+}
+
+impl Cell {
+    fn at(day: &Day, minute: u32) -> Cell {
+        let within = |ranges: &[Range]| ranges.iter().any(|r| (r.0..r.1).contains(&minute));
+        if within(&day.off) {
+            Cell::Off
+        } else if within(&day.maybe) {
+            Cell::Maybe
+        } else {
+            Cell::On
+        }
+    }
+
+    fn fill(self) -> Color32 {
+        match self {
+            Cell::On => Color32::WHITE,
+            Cell::Off => Color32::from_rgb(209, 211, 214),
+            Cell::Maybe => Color32::from_rgb(236, 237, 239),
+        }
+    }
+
+    fn bolt(self) -> Color32 {
+        match self {
+            Cell::On => Color32::from_rgb(240, 180, 20),
+            Cell::Off => Color32::from_rgb(20, 20, 24),
+            Cell::Maybe => Color32::from_rgb(140, 144, 150),
+        }
+    }
+}
+
+/// One hour as DTEK draws it: grey with a crossed-out bolt where there is no
+/// power; the half with power, if any, is white with its part of the bolt
+/// in yellow.
+fn hour_cell(p: &egui::Painter, rect: Rect, first: Cell, second: Cell) {
+    let c = rect.center();
+    let halves = [
+        (Rect::from_min_max(rect.min, pos2(c.x, rect.max.y)), first),
+        (Rect::from_min_max(pos2(c.x, rect.min.y), rect.max), second),
+    ];
+    for (half, cell) in halves {
+        p.rect_filled(half, 0.0, cell.fill());
+    }
+    if first == Cell::On && second == Cell::On {
+        return;
+    }
+    let r = (rect.width().min(rect.height()) * 0.34).min(9.0);
+    let at = |x: f32, y: f32| pos2(c.x + x * r, c.y + y * r);
+    for (half, cell) in halves {
+        let p = p.with_clip_rect(half.intersect(p.clip_rect()));
+        for part in [
+            [at(0.35, -1.0), at(0.15, 0.2), at(-0.65, 0.2)],
+            [at(-0.35, 1.0), at(-0.15, -0.2), at(0.65, -0.2)],
+        ] {
+            p.add(egui::Shape::convex_polygon(
+                part.to_vec(),
+                cell.bolt(),
+                egui::Stroke::NONE,
+            ));
+        }
+        // The slash, set off from the bolt by a gap.
+        let slash = [at(-0.9, -0.85), at(0.9, 0.85)];
+        p.line_segment(slash, (3.5, cell.fill()));
+        p.line_segment(slash, (1.5, cell.bolt()));
+    }
+}
+
+/// The plan as DTEK's table: a column per hour, a row per day.
+fn plan_table(ui: &mut egui::Ui, rows: &[(&str, i64, Option<&Day>)], minute: u32) {
+    const LABEL: f32 = 120.0;
+    const HEAD: f32 = 24.0;
+    const ROW: f32 = 34.0;
+    let width = ui.available_width();
+    let height = HEAD + ROW * rows.len() as f32;
+    let (all, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let p = ui.painter();
+    let left = all.left() + LABEL;
+    let hour = (all.right() - left) / 24.0;
+    let line = egui::Stroke::new(1.0, theme::BORDER);
+    let head = Rect::from_min_size(all.min, Vec2::new(width, HEAD));
+    p.rect_filled(head, 0.0, theme::FIELD);
+    for h in 0..24 {
+        // "00-01" where it fits.
+        let text = if hour >= 34.0 {
+            format!("{h:02}-{:02}", h + 1)
+        } else {
+            format!("{h:02}")
+        };
+        p.text(
+            pos2(left + (h as f32 + 0.5) * hour, head.center().y),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(11.0),
+            theme::TEXT,
+        );
+    }
+    for (i, (label, day, plan)) in rows.iter().enumerate() {
+        let row = Rect::from_min_size(
+            pos2(all.left(), head.bottom() + ROW * i as f32),
+            Vec2::new(width, ROW),
+        );
+        let (_, m, d) = civil_from_days(*day);
+        p.text(
+            pos2(row.left() + 8.0, row.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!("{label}, {d:02}.{m:02}"),
+            egui::FontId::proportional(13.5),
+            theme::TEXT,
+        );
+        let cells = Rect::from_min_max(pos2(left, row.top()), row.max);
+        if let Some(plan) = plan {
+            for h in 0..24 {
+                let cell = Rect::from_min_size(
+                    pos2(left + h as f32 * hour, row.top()),
+                    Vec2::new(hour, ROW),
+                );
+                let at = |m: u32| Cell::at(plan, h * 60 + m);
+                hour_cell(p, cell, at(0), at(30));
+            }
+        } else {
+            p.text(
+                cells.center(),
+                egui::Align2::CENTER_CENTER,
+                "графіка ще немає",
+                egui::FontId::proportional(13.5),
+                theme::WEAK,
+            );
+        }
+        p.hline(all.x_range(), row.top(), line);
+        if plan.is_some() {
+            for h in 0..24 {
+                p.vline(left + h as f32 * hour, row.y_range(), line);
+            }
+        }
+        if let (Some(plan), Some(pos)) = (plan, response.hover_pos()) {
+            if row.contains(pos) {
+                let mut text = match plan.off.is_empty() {
+                    true => "Без відключень".to_string(),
+                    false => format!("Без світла: {}", ranges_text(&plan.off)),
+                };
+                if !plan.maybe.is_empty() {
+                    text += &format!("\nМожливо: {}", ranges_text(&plan.maybe));
+                }
+                response.clone().on_hover_text(text);
+            }
+        }
+    }
+    p.rect_stroke(all, 2.0, line, egui::StrokeKind::Inside);
+    // Now, in the row of today.
+    let x = left + minute as f32 / 60.0 * hour;
+    let today = egui::Rangef::new(head.bottom(), head.bottom() + ROW);
+    p.vline(x, today, (2.0, Level::Alarm.color()));
 }
 
 /// Planned cuts for today and tomorrow and what comes next.
@@ -71,24 +231,38 @@ fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
                 let color = if off { Level::Warn } else { Level::Ok }.color();
                 theme::lamp(ui, &text, true, color);
             }
-            egui::Grid::new("plan").spacing([24.0, 4.0]).show(ui, |ui| {
-                for (label, day) in [("Сьогодні", today), ("Завтра", today + 1)] {
-                    ui.label(label);
-                    match known(day) {
-                        None => ui.label(RichText::new("графіка ще немає").color(theme::WEAK)),
-                        Some(d) if d.off.is_empty() && d.maybe.is_empty() => {
-                            ui.label("без відключень")
-                        }
-                        Some(d) => {
-                            let mut text = ranges_text(&d.off);
-                            if !d.maybe.is_empty() {
-                                let gap = if text.is_empty() { "" } else { ";  " };
-                                text += &format!("{gap}можливо {}", ranges_text(&d.maybe));
-                            }
-                            ui.label(RichText::new(text).strong())
-                        }
-                    };
-                    ui.end_row();
+            ui.add_space(4.0);
+            plan_table(
+                ui,
+                &[
+                    ("Сьогодні", today, known(today)),
+                    ("Завтра", today + 1, known(today + 1)),
+                ],
+                minute,
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let any_maybe = [today, today + 1]
+                    .into_iter()
+                    .filter_map(known)
+                    .any(|d| !d.maybe.is_empty());
+                let mut items = vec![
+                    (Cell::On, Cell::On, "Світло є"),
+                    (Cell::Off, Cell::Off, "Світла нема"),
+                    (Cell::Off, Cell::On, "Перші 30 хв"),
+                    (Cell::On, Cell::Off, "Другі 30 хв"),
+                ];
+                if any_maybe {
+                    items.push((Cell::Maybe, Cell::Maybe, "Можливе відключення"));
+                }
+                for (first, second, label) in items {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                    hour_cell(ui.painter(), rect, first, second);
+                    let border = egui::Stroke::new(1.0, theme::WEAK);
+                    ui.painter()
+                        .rect_stroke(rect, 2.0, border, egui::StrokeKind::Inside);
+                    ui.label(RichText::new(label).size(12.5));
+                    ui.add_space(10.0);
                 }
             });
             if !schedule.updated.is_empty() {
