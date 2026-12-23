@@ -5,6 +5,7 @@ use eframe::egui::{self, pos2, Color32, Rect, RichText, Sense, Vec2};
 use gear_ups::channel::{fill, Light};
 use gear_ups::config::Config;
 use gear_ups::events::duration_text;
+use gear_ups::history::GAP_SECS;
 use gear_ups::reserve::{Reserve, LOW_PCT};
 use gear_ups::schedule::{hm, Day, Range, Schedule};
 use gear_ups::snapshot::unix_now;
@@ -423,19 +424,31 @@ fn card(ui: &mut egui::Ui, periods: &[Period], lights: &[Light], schedule: &Sche
                 weak(ui, "ПК від батареї ДБЖ");
                 weak(ui, "Невідомо");
                 ui.end_row();
+                // Up to the last reading: the seconds since then are not
+                // unknown, just not polled yet.
+                let end = periods
+                    .last()
+                    .map(|p| p.to)
+                    .filter(|&t| t <= now && now - t <= GAP_SECS)
+                    .unwrap_or(now);
                 for (label, days) in [("Сьогодні", 1), ("7 днів", 7), ("30 днів", 30)]
                 {
                     let from = start(today - days + 1).max(first);
-                    let [mains, inverter, battery] = totals(periods, from, now);
-                    let (on, off) = light_totals(&filled, from, now);
+                    let [mains, inverter, battery] = totals(periods, from, end);
+                    let (on, off) = light_totals(&filled, from, end);
                     let (with, without) = (mains + on, inverter + battery + off);
-                    let unknown = now.saturating_sub(from + with + without);
+                    let unknown = end.saturating_sub(from + with + without);
                     ui.label(label);
                     for secs in [with, without] {
                         ui.label(RichText::new(duration_text(secs as i64)).strong());
                     }
-                    for secs in [inverter, battery, unknown] {
+                    for secs in [inverter, battery] {
                         weak(ui, &duration_text(secs as i64));
+                    }
+                    if unknown < 60 {
+                        weak(ui, "—");
+                    } else {
+                        weak(ui, &duration_text(unknown as i64));
                     }
                     ui.end_row();
                 }
