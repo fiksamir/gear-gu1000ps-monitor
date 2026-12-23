@@ -279,6 +279,11 @@ pub fn status_card(ui: &mut egui::Ui, view: &View, cfg: &Config, reserve: Option
                 );
                 ui.label("· вистачить приблизно на");
                 ui.label(RichText::new(duration_text(r.minutes as i64 * 60)).strong());
+                ui.label(format!("за споживання ~{} Вт", r.total_w))
+                    .on_hover_text(format!(
+                        "ДБЖ ~{} Вт за останні 5 хв, решта — з налаштувань.",
+                        r.ups_w
+                    ));
             });
             let size = Vec2::new(ui.available_width(), 6.0);
             let (bar, _) = ui.allocate_exact_size(size, Sense::hover());

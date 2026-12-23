@@ -52,10 +52,13 @@ pub struct Config {
     /// Public Telegram channel that tells the actual power cuts (empty = none).
     pub outage_channel: String,
     /// The separate inverter's battery, for the estimate of its charge:
-    /// capacity at 12 V (0 = none), the usual draw from it, and how long it
-    /// takes to charge from empty.
+    /// capacity at 12 V (0 = none), the usual draw from it besides the UPS,
+    /// and how long it takes to charge from empty.
     pub inverter_battery_ah: u32,
-    pub inverter_load_w: u32,
+    pub inverter_other_w: u32,
+    /// Version 0.7.0 kept the whole draw, with the UPS in it.
+    #[serde(skip_serializing)]
+    pub inverter_load_w: Option<u32>,
     pub inverter_charge_hours: u32,
     /// The charge last read off the battery's own app, and when (unix).
     pub inverter_read_pct: u32,
@@ -99,7 +102,8 @@ impl Default for Config {
             outage_group: String::new(),
             outage_channel: String::new(),
             inverter_battery_ah: 0,
-            inverter_load_w: 300,
+            inverter_other_w: 200,
+            inverter_load_w: None,
             inverter_charge_hours: 6,
             inverter_read_pct: 100,
             inverter_read_at: 0,
@@ -169,7 +173,10 @@ impl Config {
         }
         self.outage_channel = channel::clean_name(&self.outage_channel);
         self.inverter_battery_ah = self.inverter_battery_ah.min(5_000);
-        self.inverter_load_w = self.inverter_load_w.clamp(10, 10_000);
+        if let Some(total) = self.inverter_load_w.take() {
+            self.inverter_other_w = total.saturating_sub(100);
+        }
+        self.inverter_other_w = self.inverter_other_w.min(10_000);
         self.inverter_charge_hours = self.inverter_charge_hours.clamp(1, 48);
         self.inverter_read_pct = self.inverter_read_pct.min(100);
         self.telegram_token.0 = self.telegram_token.0.trim().to_string();

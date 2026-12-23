@@ -1,10 +1,12 @@
 //! An estimate of the charge of the separate inverter's battery. Nothing
-//! measures it here: it is counted from how long the power was off and on
-//! and what the settings say about the battery, starting from the last
-//! charge the user read off the battery's own app.
+//! measures it here: it is counted from how long the power was off and on,
+//! the load the UPS reported meanwhile and what the settings say about the
+//! battery and the other consumers, starting from the last charge the user
+//! read off the battery's own app.
 
 use crate::channel::{fill, Light};
 use crate::config::Config;
+use crate::history::{Sample, ARCHIVE_SECS};
 use crate::supply::{Period, Source};
 
 /// Below this the window warns.
@@ -13,13 +15,60 @@ pub const LOW_PCT: f32 = 25.0;
 const BATTERY_V: f32 = 12.8;
 /// Counting starts at most this far back, from a full battery: older
 /// readings no longer matter, as it has been charged since.
-const HORIZON_SECS: u64 = 7 * 86_400;
+pub const HORIZON_SECS: u64 = 7 * 86_400;
+/// The load jumps every second; what is left is told from its mean over this.
+pub const RECENT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reserve {
     pub pct: f32,
-    /// How long it lasts at the usual consumption.
+    /// How long it lasts at the present consumption.
     pub minutes: u32,
+    /// What the UPS takes now.
+    pub ups_w: u32,
+    /// The same with the other consumers.
+    pub total_w: u32,
+}
+
+/// The load of the UPS, oldest first.
+pub struct Loads<'a> {
+    /// 5-minute means. None where the PC was off: the UPS then takes next to
+    /// nothing.
+    pub archive: &'a [Sample],
+    /// Readings of the last minutes (older ones are ignored).
+    pub recent: &'a [Sample],
+}
+
+impl Loads<'_> {
+    /// Mean percentage of the last `RECENT_SECS`.
+    fn now_pct(&self, now: u64) -> f32 {
+        let from = now.saturating_sub(RECENT_SECS);
+        let (sum, n) = self
+            .recent
+            .iter()
+            .rev()
+            .take_while(|s| s.t >= from)
+            .fold((0.0, 0u32), |(sum, n), s| (sum + s.load_pct, n + 1));
+        if n > 0 {
+            sum / n as f32
+        } else {
+            self.archive.last().map_or(0.0, |s| s.load_pct)
+        }
+    }
+
+    /// Percentage times seconds from `from` to `to`.
+    fn pct_secs(&self, from: u64, to: u64) -> f32 {
+        let half = ARCHIVE_SECS / 2;
+        let first = self.archive.partition_point(|s| s.t + half <= from);
+        self.archive[first..]
+            .iter()
+            .take_while(|s| s.t < to + half)
+            .map(|s| {
+                let secs = (s.t + half).min(to).saturating_sub((s.t - half).max(from));
+                s.load_pct * secs as f32
+            })
+            .sum()
+    }
 }
 
 impl Reserve {
@@ -29,13 +78,20 @@ impl Reserve {
 }
 
 /// None when no inverter battery is set up.
-pub fn estimate(cfg: &Config, periods: &[Period], lights: &[Light], now: u64) -> Option<Reserve> {
+pub fn estimate(
+    cfg: &Config,
+    periods: &[Period],
+    lights: &[Light],
+    loads: &Loads,
+    now: u64,
+) -> Option<Reserve> {
     let capacity_wh = cfg.inverter_battery_ah as f32 * BATTERY_V;
     if capacity_wh <= 0.0 {
         return None;
     }
-    let load_w = cfg.inverter_load_w as f32;
-    let full_secs = capacity_wh / load_w * 3_600.0;
+    let capacity_ws = capacity_wh * 3_600.0;
+    let other_w = cfg.inverter_other_w as f32;
+    let w_per_pct = cfg.ups_power_w as f32 / 100.0;
     let recharge_secs = cfg.inverter_charge_hours as f32 * 3_600.0;
 
     let oldest = now.saturating_sub(HORIZON_SECS);
@@ -57,13 +113,19 @@ pub fn estimate(cfg: &Config, periods: &[Period], lights: &[Light], now: u64) ->
         let change = if l.on {
             secs / recharge_secs
         } else {
-            -secs / full_secs
+            let ups_ws = loads.pct_secs(l.from, l.to) * w_per_pct;
+            -(secs * other_w + ups_ws) / capacity_ws
         };
         (pct + change * 100.0).clamp(0.0, 100.0)
     });
+    let ups_w = loads.now_pct(now) * w_per_pct;
+    let total_w = ups_w + other_w;
     Some(Reserve {
         pct,
-        minutes: (pct / 100.0 * full_secs / 60.0) as u32,
+        // At least something is always on; keeps the time finite.
+        minutes: (pct / 100.0 * capacity_ws / total_w.max(10.0) / 60.0) as u32,
+        ups_w: ups_w.round() as u32,
+        total_w: total_w.round() as u32,
     })
 }
 
@@ -73,11 +135,16 @@ mod tests {
 
     const T: u64 = 2_000_000_000;
 
+    const IDLE: Loads = Loads {
+        archive: &[],
+        recent: &[],
+    };
+
     /// 100 Ah at 128 W: 10 hours from full; recharged in 5.
     fn cfg() -> Config {
         Config {
             inverter_battery_ah: 100,
-            inverter_load_w: 128,
+            inverter_other_w: 128,
             inverter_charge_hours: 5,
             ..Config::default()
         }
@@ -101,7 +168,7 @@ mod tests {
             period(-3, -2, Source::Mains),
             period(-2, 0, Source::Inverter),
         ];
-        let r = estimate(&cfg(), &periods, &[], T).unwrap();
+        let r = estimate(&cfg(), &periods, &[], &IDLE, T).unwrap();
         assert!((r.pct - 60.0).abs() < 0.1);
         assert!((359..=360).contains(&r.minutes));
         assert!(!r.low());
@@ -115,7 +182,7 @@ mod tests {
             to,
             on: false,
         }];
-        let r = estimate(&cfg(), &[period(-1, 0, Source::Inverter)], &off, T).unwrap();
+        let r = estimate(&cfg(), &[period(-1, 0, Source::Inverter)], &off, &IDLE, T).unwrap();
         assert!((r.pct - 10.0).abs() < 0.1 && r.low());
     }
 
@@ -125,12 +192,49 @@ mod tests {
         c.inverter_read_at = hours(-1, 0).0;
         c.inverter_read_pct = 50;
         let periods = [period(-5, 0, Source::Inverter)];
-        let r = estimate(&c, &periods, &[], T).unwrap();
+        let r = estimate(&c, &periods, &[], &IDLE, T).unwrap();
         assert!((r.pct - 40.0).abs() < 0.1);
     }
 
     #[test]
+    fn counts_the_load_of_the_ups() {
+        let sample = |t: u64, load_pct: f32| Sample {
+            t,
+            input_v: 226.0,
+            output_v: 226.0,
+            load_pct,
+            battery_v: 26.6,
+            on_battery: false,
+            temp_c: 40.0,
+            charge_pct: 100.0,
+            counted_pct: 100.0,
+        };
+        let c = Config {
+            ups_power_w: 1_280,
+            ..cfg()
+        };
+        // The PC took 128 W for the last 2 of 4 hours, and 384 W just now.
+        let start = hours(-2, 0).0;
+        let slots = (0..24).map(|i| sample(start + i * ARCHIVE_SECS + ARCHIVE_SECS / 2, 10.0));
+        let archive: Vec<Sample> = slots.collect();
+        let recent = [
+            sample(T - 3_600, 90.0),
+            sample(T - 9, 20.0),
+            sample(T, 40.0),
+        ];
+        let loads = Loads {
+            archive: &archive,
+            recent: &recent,
+        };
+        let periods = [period(-4, 0, Source::Inverter)];
+        let r = estimate(&c, &periods, &[], &loads, T).unwrap();
+        assert!((r.pct - 40.0).abs() < 0.1);
+        assert_eq!((r.ups_w, r.total_w), (384, 512));
+        assert!((59..=60).contains(&r.minutes));
+    }
+
+    #[test]
     fn nothing_without_a_battery() {
-        assert_eq!(estimate(&Config::default(), &[], &[], T), None);
+        assert_eq!(estimate(&Config::default(), &[], &[], &IDLE, T), None);
     }
 }

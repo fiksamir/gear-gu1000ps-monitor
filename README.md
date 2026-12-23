@@ -215,7 +215,7 @@ sc config upsSmartServer start= auto && sc start upsSmartServer
 | `outage_region` | `"kyiv-region"` | область: назва файлу в outage-data-ua |
 | `outage_channel` | `""` | публічний Telegram-канал про відключення (порожній — не читати) |
 | `inverter_battery_ah` | `0` | ємність акумуляторів зовнішнього інвертора (12 В), А·год: для оцінки заряду; нижче 25 % — попередження у вікні й у Telegram (`0` — не показувати) |
-| `inverter_load_w` | `300` | середнє споживання від цих акумуляторів, Вт |
+| `inverter_other_w` | `200` | середнє споживання від цих акумуляторів, крім ДБЖ, Вт: навантаження ДБЖ програма додає сама за його показниками |
 | `inverter_charge_hours` | `6` | за скільки годин вони заряджаються повністю |
 | `inverter_read_pct`, `inverter_read_at` | `100`, `0` | заряд, востаннє введений із застосунку BMS, і коли (unix) |
 | `telegram_token` | `""` | токен Telegram-бота від @BotFather (порожній — бота вимкнено) |

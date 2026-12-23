@@ -197,6 +197,10 @@ struct Monitor {
     /// and keep answering with the same stale line.
     last_raw: Option<String>,
     archiver: history::Archiver,
+    /// The UPS's load for the estimate of the inverter battery: 5-minute
+    /// means of the last days and the readings of the last minutes.
+    load_slots: Vec<history::Sample>,
+    load_recent: Vec<history::Sample>,
     /// What feeds the input: mains, a separate battery inverter or nothing.
     supply: Tracker,
     journal: Journal,
@@ -228,19 +232,24 @@ const FROZEN_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// A tracker primed with the whole history: it knows the inverter's usual
 /// voltage, a restart does not hide a running inverter for the length of the
-/// window, and the periods the service did not live to record are in it.
-fn recent_supply() -> Tracker {
+/// window, and the periods the service did not live to record are in it. With
+/// it the 5-minute means that the inverter battery's estimate needs.
+fn recent_supply() -> (Tracker, Vec<history::Sample>) {
     let mut reader = history::Reader::default();
     reader.refresh();
     let tracker = std::mem::take(&mut reader.tracker);
     if let Some(v) = tracker.detector.usual_v() {
         log(&format!("звична напруга інвертора: {v} В"));
     }
-    tracker
+    let oldest = snapshot::unix_now().saturating_sub(reserve::HORIZON_SECS);
+    let mut slots = std::mem::take(&mut reader.archive);
+    slots.retain(|s| s.t >= oldest);
+    (tracker, slots)
 }
 
 impl Monitor {
     fn new(cfg: Config, bot: telegram::Handle) -> Monitor {
+        let (supply, load_slots) = recent_supply();
         let mut monitor = Monitor {
             cfg,
             ups: None,
@@ -255,7 +264,9 @@ impl Monitor {
             ups_off_sent: false,
             last_raw: None,
             archiver: history::Archiver::default(),
-            supply: recent_supply(),
+            load_slots,
+            load_recent: Vec::new(),
+            supply,
             journal: Journal::open(),
             usual_v: inverter::load_usual(),
             reserve_low: false,
@@ -399,12 +410,19 @@ impl Monitor {
             // from on_power_down with the last known status.
             let mut sample = history::Sample::from_status(snapshot::unix_now(), &s);
             self.track_supply(&sample);
+            self.load_recent.push(sample);
+            self.load_recent
+                .retain(|s| s.t + reserve::RECENT_SECS >= sample.t);
             self.watch_reserve();
             // After handle(), so the gauge has counted this poll.
             self.handle(s);
             sample.counted_pct = self.counted_charge();
             history::append(sample);
-            self.archiver.push(sample);
+            if let Some(slot) = self.archiver.push(sample) {
+                self.load_slots.push(slot);
+                self.load_slots
+                    .retain(|s| s.t + reserve::HORIZON_SECS >= slot.t);
+            }
         }
         self.publish();
     }
@@ -424,7 +442,11 @@ impl Monitor {
             .map(|c| c.lights())
             .unwrap_or_default();
         let now = snapshot::unix_now();
-        let Some(r) = reserve::estimate(&self.cfg, &periods, &lights, now) else {
+        let loads = reserve::Loads {
+            archive: &self.load_slots,
+            recent: &self.load_recent,
+        };
+        let Some(r) = reserve::estimate(&self.cfg, &periods, &lights, &loads, now) else {
             return;
         };
         if r.low() && !self.reserve_low {
@@ -646,7 +668,10 @@ impl Monitor {
 
     fn notify_power_lost(&self, s: &Status) {
         let capacity = self.gauge.capacity(self.cfg.battery_ah as f32);
-        let counted = Some((self.gauge.charge_pct(snapshot::unix_now(), capacity), capacity));
+        let counted = Some((
+            self.gauge.charge_pct(snapshot::unix_now(), capacity),
+            capacity,
+        ));
         let (charge, minutes) = battery::estimate(
             s,
             self.nominal_battery_v,
@@ -763,7 +788,11 @@ impl Monitor {
             battery_capacity_ah: Some(capacity),
             battery_learned_on: self.gauge.learned_on.clone(),
             telegram: Some(self.bot.state()),
-            inverter_since_unix: self.supply.detector.since().filter(|_| connected && !on_battery),
+            inverter_since_unix: self
+                .supply
+                .detector
+                .since()
+                .filter(|_| connected && !on_battery),
         });
     }
 

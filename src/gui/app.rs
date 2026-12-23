@@ -175,7 +175,12 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
     }
     if let Ok(history) = v.history.lock() {
         let lights = supply::channel_lights(v, cfg);
-        s.reserve = reserve::estimate(cfg, &history.supply, lights, snapshot::unix_now());
+        let loads = reserve::Loads {
+            archive: &history.archive,
+            recent: &history.samples,
+        };
+        let now = snapshot::unix_now();
+        s.reserve = reserve::estimate(cfg, &history.supply, lights, &loads, now);
     }
     match v.service {
         SvcState::NotInstalled => {
@@ -660,8 +665,8 @@ impl GuiApp {
             };
             let ah = &mut f.inverter_battery_ah;
             row("Ємність (12 В)", "inv_ah", ah, (0.0, 5_000.0, 10.0), "А·год");
-            let watts = &mut f.inverter_load_w;
-            row("Середнє споживання", "inv_w", watts, (10.0, 10_000.0, 10.0), "Вт");
+            let watts = &mut f.inverter_other_w;
+            row("Споживання без ДБЖ", "inv_w", watts, (0.0, 10_000.0, 10.0), "Вт");
             let hours = &mut f.inverter_charge_hours;
             row("Повністю заряджається за", "inv_h", hours, (1.0, 48.0, 1.0), "год");
             let weak = |text: &str| RichText::new(text).color(theme::WEAK);
@@ -671,6 +676,10 @@ impl GuiApp {
             let Some(reserve) = reserve else {
                 return;
             };
+            ui.label(weak(&format!(
+                "Зараз разом ~{} Вт, з них ДБЖ ~{} Вт за його показниками.",
+                reserve.total_w, reserve.ups_w
+            )));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Заряд за застосунком BMS");
@@ -698,7 +707,7 @@ impl GuiApp {
                 Some(Ok(m)) => ui.label(RichText::new(m).color(Level::Ok.color())),
                 Some(Err(e)) => ui.label(RichText::new(e).color(Level::Alarm.color())),
                 None => ui.label(weak(
-                    "Це оцінка за тривалістю відключень. Час від часу звіряйте її із застосунком.",
+                    "Це оцінка за тривалістю відключень і споживанням. Час від часу звіряйте її із застосунком.",
                 )),
             };
         });
@@ -1534,7 +1543,7 @@ impl GuiApp {
                     outage_group: self.saved.outage_group.clone(),
                     outage_channel: self.saved.outage_channel.clone(),
                     inverter_battery_ah: self.saved.inverter_battery_ah,
-                    inverter_load_w: self.saved.inverter_load_w,
+                    inverter_other_w: self.saved.inverter_other_w,
                     inverter_charge_hours: self.saved.inverter_charge_hours,
                     inverter_read_pct: self.saved.inverter_read_pct,
                     inverter_read_at: self.saved.inverter_read_at,

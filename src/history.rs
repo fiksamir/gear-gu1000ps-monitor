@@ -141,18 +141,22 @@ pub struct Archiver {
 }
 
 impl Archiver {
-    pub fn push(&mut self, s: Sample) {
+    /// Returns the means of the slot that `s` finished.
+    pub fn push(&mut self, s: Sample) -> Option<Sample> {
+        let mut finished = None;
         if self
             .slot
             .first()
             .is_some_and(|f| f.t / ARCHIVE_SECS != s.t / ARCHIVE_SECS)
         {
-            if let Some(m) = mean(&self.slot) {
+            finished = mean(&self.slot);
+            if let Some(m) = finished {
                 append_to(&archive_path(), m);
             }
             self.slot.clear();
         }
         self.slot.push(s);
+        finished
     }
 }
 
