@@ -429,8 +429,13 @@ fn card(ui: &mut egui::Ui, periods: &[Period], lights: &[Light], schedule: &Sche
         // Usually the channel leaves nothing open; then there is no column.
         let any_unknown = rows.iter().any(|r| r.2[2] >= 60);
         let details = if any_unknown { 3 } else { 2 };
+        // Even columns over the whole card.
+        let columns = (3 + details) as f32;
+        let gap = 16.0;
+        let column = (ui.available_width() - gap * (columns - 1.0)) / columns;
         egui::Grid::new("supply_totals")
-            .spacing([24.0, 4.0])
+            .spacing([gap, 4.0])
+            .min_col_width(column.max(0.0))
             .show(ui, |ui| {
                 let weak = |ui: &mut egui::Ui, text: &str| {
                     ui.label(RichText::new(text).color(theme::WEAK));
