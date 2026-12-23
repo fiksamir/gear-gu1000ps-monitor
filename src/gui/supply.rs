@@ -411,6 +411,24 @@ fn card(ui: &mut egui::Ui, periods: &[Period], lights: &[Light], schedule: &Sche
             return;
         };
 
+        // Up to the last reading: the seconds since then are not unknown,
+        // just not polled yet.
+        let end = periods
+            .last()
+            .map(|p| p.to)
+            .filter(|&t| t <= now && now - t <= GAP_SECS)
+            .unwrap_or(now);
+        let rows = [("Сьогодні", 1), ("7 днів", 7), ("30 днів", 30)].map(|(label, days)| {
+            let from = start(today - days + 1).max(first);
+            let [mains, inverter, battery] = totals(periods, from, end);
+            let (on, off) = light_totals(&filled, from, end);
+            let (with, without) = (mains + on, inverter + battery + off);
+            let unknown = end.saturating_sub(from + with + without);
+            (label, [with, without], [inverter, battery, unknown])
+        });
+        // Usually the channel leaves nothing open; then there is no column.
+        let any_unknown = rows.iter().any(|r| r.2[2] >= 60);
+        let details = if any_unknown { 3 } else { 2 };
         egui::Grid::new("supply_totals")
             .spacing([24.0, 4.0])
             .show(ui, |ui| {
@@ -420,35 +438,18 @@ fn card(ui: &mut egui::Ui, periods: &[Period], lights: &[Light], schedule: &Sche
                 ui.label("");
                 ui.label("Світло було");
                 ui.label("Без світла");
-                weak(ui, "ПК від інвертора");
-                weak(ui, "ПК від батареї ДБЖ");
-                weak(ui, "Невідомо");
+                let heads = ["ПК від інвертора", "ПК від батареї ДБЖ", "Невідомо"];
+                for head in &heads[..details] {
+                    weak(ui, head);
+                }
                 ui.end_row();
-                // Up to the last reading: the seconds since then are not
-                // unknown, just not polled yet.
-                let end = periods
-                    .last()
-                    .map(|p| p.to)
-                    .filter(|&t| t <= now && now - t <= GAP_SECS)
-                    .unwrap_or(now);
-                for (label, days) in [("Сьогодні", 1), ("7 днів", 7), ("30 днів", 30)]
-                {
-                    let from = start(today - days + 1).max(first);
-                    let [mains, inverter, battery] = totals(periods, from, end);
-                    let (on, off) = light_totals(&filled, from, end);
-                    let (with, without) = (mains + on, inverter + battery + off);
-                    let unknown = end.saturating_sub(from + with + without);
+                for (label, main, rest) in rows {
                     ui.label(label);
-                    for secs in [with, without] {
+                    for secs in main {
                         ui.label(RichText::new(duration_text(secs as i64)).strong());
                     }
-                    for secs in [inverter, battery] {
+                    for &secs in &rest[..details] {
                         weak(ui, &duration_text(secs as i64));
-                    }
-                    if unknown < 60 {
-                        weak(ui, "—");
-                    } else {
-                        weak(ui, &duration_text(unknown as i64));
                     }
                     ui.end_row();
                 }
