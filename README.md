@@ -219,6 +219,7 @@ sc config upsSmartServer start= auto && sc start upsSmartServer
 | `inverter_other_w` | `200` | середнє споживання від цих акумуляторів, крім ДБЖ, Вт: навантаження ДБЖ програма додає сама за його показниками |
 | `inverter_charge_hours` | `6` | за скільки годин вони заряджаються повністю |
 | `inverter_read_pct`, `inverter_read_at` | `100`, `0` | заряд, востаннє введений із застосунку BMS, і коли (unix) |
+| `inverter_bms_host` | порожньо | адреса плати, що читає BMS цих акумуляторів, наприклад `gear-bms.local` (порожньо — заряд лише за оцінкою) |
 | `telegram_token` | `""` | токен Telegram-бота від @BotFather (порожній — бота вимкнено) |
 | `telegram_notify` | `true` | надсилати сповіщення в прив'язаний чат |
 
