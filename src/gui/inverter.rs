@@ -56,13 +56,13 @@ pub fn tab(
         ui.columns(2, |cols| {
             charge_card(&mut cols[0], b, reserve, fresh, age);
             whole_card(&mut cols[0], b, cfg, reserve);
-            power_tiles(&mut cols[1], b);
+            power_tiles(&mut cols[1], b, cfg);
             cells_card(&mut cols[1], b);
             health_card(&mut cols[1], bms);
         });
     } else {
         charge_card(ui, b, reserve, fresh, age);
-        power_tiles(ui, b);
+        power_tiles(ui, b, cfg);
         cells_card(ui, b);
         whole_card(ui, b, cfg, reserve);
         health_card(ui, bms);
@@ -181,13 +181,24 @@ fn arc(ui: &mut egui::Ui, pct: f32, value: &str, (state, state_color): (&str, Co
     text(2.0, state, 15.0, state_color);
 }
 
-fn power_tiles(ui: &mut egui::Ui, b: &Battery) {
+/// The inverter has more batteries than the one with the BMS.
+fn one_of_several(b: &Battery, cfg: &Config) -> bool {
+    cfg.inverter_battery_ah as f32 > b.full_ah * 1.2
+}
+
+fn power_tiles(ui: &mut egui::Ui, b: &Battery, cfg: &Config) {
     let flow = if b.amps >= IDLE_A {
         ("у акумулятор", Level::Ok.color())
     } else if b.amps <= -IDLE_A {
         ("з акумулятора", Level::Warn.color())
     } else {
         ("струму немає", theme::WEAK)
+    };
+    // The arc tells the direction already.
+    let note = if one_of_several(b, cfg) {
+        "лише акумулятор із BMS"
+    } else {
+        flow.0
     };
     // The BMS allows about its capacity in amps.
     let share = b.amps.abs() / b.full_ah.max(1.0);
@@ -209,7 +220,7 @@ fn power_tiles(ui: &mut egui::Ui, b: &Battery) {
             "усього акумулятора",
         );
         let value = format!("{:.2} А", b.amps.abs());
-        theme::tile(&mut cols[1], "A", "СТРУМ", &value, (share, flow.1), flow.0);
+        theme::tile(&mut cols[1], "A", "СТРУМ", &value, (share, flow.1), note);
         let value = format!("{:.0} Вт", (b.amps * b.volts).abs());
         theme::tile(
             &mut cols[2],
@@ -217,7 +228,7 @@ fn power_tiles(ui: &mut egui::Ui, b: &Battery) {
             "ПОТУЖНІСТЬ",
             &value,
             (share, flow.1),
-            flow.0,
+            note,
         );
     });
 }
@@ -279,6 +290,11 @@ fn whole_card(ui: &mut egui::Ui, b: &Battery, cfg: &Config, reserve: Option<Rese
             ));
             return;
         };
+        ui.horizontal(|ui| {
+            let watts = format!("~{} Вт", r.total_w);
+            ui.label(RichText::new(watts).size(23.0).strong());
+            ui.label(weak("загальне споживання, оцінка"));
+        });
         match r.full_in {
             Some(0) => {
                 ui.label(RichText::new("Заряджено").strong().color(Level::Ok.color()));
@@ -296,13 +312,12 @@ fn whole_card(ui: &mut egui::Ui, b: &Battery, cfg: &Config, reserve: Option<Rese
             ui.label(RichText::new(duration_text(r.minutes as i64 * 60)).strong());
         });
         ui.label(weak(format!(
-            "За споживання ~{} Вт: ДБЖ ~{} Вт, решта ~{} Вт з налаштувань. Загальна ємність {} А·год.",
-            r.total_w,
+            "Споживання: ДБЖ ~{} Вт за його показниками, решта ~{} Вт з налаштувань. Загальна ємність {} А·год.",
             r.ups_w,
             r.total_w.saturating_sub(r.ups_w),
             cfg.inverter_battery_ah
         )));
-        if cfg.inverter_battery_ah as f32 > b.full_ah * 1.2 {
+        if one_of_several(b, cfg) {
             ui.label(weak(
                 "BMS бачить лише один акумулятор: струм, потужність, А·год і комірки на цій вкладці — тільки його. Вважаємо, що решта заряджені так само.",
             ));
