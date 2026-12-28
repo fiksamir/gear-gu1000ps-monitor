@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::Status;
+use crate::reserve::Reserve;
 use crate::telegram::BotState;
 use crate::winutil::data_dir;
 
@@ -51,6 +52,9 @@ pub struct Snapshot {
     /// battery inverter's (see `inverter::Detector`), on mains only.
     #[serde(default)]
     pub inverter_since_unix: Option<u64>,
+    /// The inverter battery's charge, if one is set up.
+    #[serde(default)]
+    pub reserve: Option<Reserve>,
 }
 
 pub fn path() -> PathBuf {

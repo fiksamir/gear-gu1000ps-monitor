@@ -21,9 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::battery;
+use crate::bms::{Bms, IDLE_A};
 use crate::events::duration_text;
 use crate::config::Config;
 use crate::protocol;
+use crate::reserve::Reserve;
 use crate::snapshot::{self, Snapshot};
 use crate::winutil::{self, data_dir, log};
 
@@ -297,6 +299,7 @@ struct Bot {
 
 const HELP: &str = "Команди:\n\
     /status — стан живлення і батареї\n\
+    /inverter — заряд акумулятора інвертора\n\
     /shutdown — вимкнути ПК (через 60 с, можна скасувати)\n\
     /hibernate — гібернація ПК\n\
     /cancel — скасувати вимкнення ПК\n\
@@ -503,6 +506,10 @@ impl Bot {
                 log("команда з Telegram: запит стану");
                 self.send(chat, &status_text(), None);
             }
+            "/inverter" => {
+                log("команда з Telegram: запит заряду інвертора");
+                self.send(chat, &inverter_text(), None);
+            }
             "/shutdown" => {
                 log("команда з Telegram: запит на вимкнення ПК, чекаю підтвердження");
                 self.confirm(chat, Action::Shutdown);
@@ -706,9 +713,73 @@ fn notify_loop(rx: Receiver<Note>, target: Target) {
 fn status_text() -> String {
     let cfg = Config::read().ok().flatten().unwrap_or_default();
     match snapshot::read() {
-        Some(snap) if !snap.is_stale() => describe(&snap, &cfg),
+        Some(snap) if !snap.is_stale() => {
+            let mut text = describe(&snap, &cfg);
+            if let Some(r) = snap.reserve {
+                text += &format!("\nАкумулятор інвертора {}.", r.pct_text());
+            }
+            text
+        }
         _ => "Служба GearUps не оновлює стан.".into(),
     }
+}
+
+/// The answer to /inverter.
+fn inverter_text() -> String {
+    let cfg = Config::read().ok().flatten().unwrap_or_default();
+    let reserve = snapshot::read()
+        .filter(|s| !s.is_stale())
+        .and_then(|s| s.reserve);
+    describe_inverter(reserve, Bms::load(&cfg).as_ref(), snapshot::unix_now())
+}
+
+fn describe_inverter(reserve: Option<Reserve>, bms: Option<&Bms>, now: u64) -> String {
+    let fresh = bms.filter(|b| b.is_fresh(now)).map(|b| &b.battery);
+    // The BMS file may be newer than the service's last estimate.
+    let charge = match (fresh, reserve) {
+        (Some(b), _) => format!("{} %", b.pct),
+        (None, Some(r)) => Reserve {
+            measured: false,
+            ..r
+        }
+        .pct_text(),
+        (None, None) => {
+            return "Заряд інвертора невідомий. Перевірте картку «Акумулятор інвертора» \
+                    в налаштуваннях GearUps: ємність акумуляторів і адресу плати з BMS."
+                .into()
+        }
+    };
+    let state = match (fresh, reserve.and_then(|r| r.full_in)) {
+        (Some(b), _) if b.amps <= -IDLE_A => ", розряджається",
+        (_, Some(0)) => ", заряджено",
+        (Some(b), _) if b.amps >= IDLE_A => ", заряджається",
+        (None, Some(_)) => ", заряджається",
+        _ => "",
+    };
+    let mut lines = vec![format!("🔋 Акумулятор інвертора {charge}{state}.")];
+    if let Some(r) = reserve {
+        if let Some(minutes) = r.full_in.filter(|&m| m > 0 && state == ", заряджається") {
+            lines.push(format!(
+                "Повний приблизно через {}.",
+                duration_text(minutes as i64 * 60)
+            ));
+        }
+        lines.push(format!(
+            "Без світла вистачить приблизно на {} за споживання ~{} Вт.",
+            duration_text(r.minutes as i64 * 60),
+            r.total_w
+        ));
+    }
+    match (fresh, bms) {
+        (Some(b), _) => lines.push(format!("Напруга {:.2} В.", b.volts)),
+        (None, Some(b)) => lines.push(format!(
+            "Це оцінка: плата з BMS не на зв'язку, останні дані {} тому ({} %).",
+            duration_text(now.saturating_sub(b.read_at) as i64),
+            b.battery.pct
+        )),
+        (None, None) => lines.push("Це оцінка: даних від BMS немає.".into()),
+    }
+    lines.join("\n")
 }
 
 fn describe(snap: &Snapshot, cfg: &Config) -> String {
@@ -810,6 +881,46 @@ mod tests {
     #[test]
     fn help_lists_commands_for_the_menu() {
         let n = HELP.lines().skip(1).filter(|l| l.split_once(" — ").is_some()).count();
-        assert_eq!(n, 5);
+        assert_eq!(n, 6);
+    }
+
+    #[test]
+    fn tells_the_charge_of_the_inverter() {
+        let now = 2_000_000_000;
+        let reserve = |full_in, measured| {
+            Some(Reserve {
+                pct: 84.6,
+                minutes: 400,
+                ups_w: 100,
+                total_w: 360,
+                full_in,
+                measured,
+            })
+        };
+        let bms = |age: u64, amps: f32| Bms {
+            read_at: now - age,
+            battery: crate::bms::Battery {
+                pct: 85,
+                volts: 13.2,
+                amps,
+                ..Default::default()
+            },
+            ..Bms::default()
+        };
+        assert_eq!(
+            describe_inverter(reserve(None, true), Some(&bms(60, -14.1)), now),
+            "🔋 Акумулятор інвертора 85 %, розряджається.\n\
+             Без світла вистачить приблизно на 6 год 40 хв за споживання ~360 Вт.\n\
+             Напруга 13.20 В."
+        );
+        let charging = describe_inverter(reserve(Some(36), true), Some(&bms(60, 17.0)), now);
+        assert!(charging.contains("85 %, заряджається.\nПовний приблизно через 36 хв."));
+        // The board is silent: an estimate, even if the service has not yet noticed.
+        let silent = describe_inverter(reserve(Some(0), true), Some(&bms(7_200, 0.0)), now);
+        assert!(silent.contains("~85 %, заряджено."));
+        assert!(silent.contains("останні дані 2 год тому (85 %)"));
+        // The BMS alone, without the capacity in the settings.
+        assert!(describe_inverter(None, Some(&bms(60, 0.0)), now).contains("85 %.\nНапруга"));
+        assert!(describe_inverter(None, None, now).contains("невідомий"));
     }
 }

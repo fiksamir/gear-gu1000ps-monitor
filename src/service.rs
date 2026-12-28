@@ -22,7 +22,7 @@ use crate::hid::Ups;
 use crate::history;
 use crate::inverter;
 use crate::protocol::{self, Ratings, Status};
-use crate::reserve;
+use crate::reserve::{self, Reserve};
 use crate::snapshot::{self, Snapshot};
 use crate::supply::{self, Journal, Tracker};
 use crate::telegram::{self, Note, Remote};
@@ -208,8 +208,9 @@ struct Monitor {
     journal: Journal,
     /// The inverter's usual voltage as saved in its file.
     usual_v: Option<i32>,
-    /// The inverter battery's low charge was reported, and when it was last
-    /// estimated.
+    /// The inverter battery's charge, whether it was reported as low, and
+    /// when it was last estimated.
+    reserve: Option<Reserve>,
     reserve_low: bool,
     reserve_at: Option<Instant>,
     raw_changed_at: Instant,
@@ -271,6 +272,7 @@ impl Monitor {
             supply,
             journal: Journal::open(),
             usual_v: inverter::load_usual(),
+            reserve: None,
             reserve_low: false,
             reserve_at: None,
             raw_changed_at: Instant::now(),
@@ -415,7 +417,6 @@ impl Monitor {
             self.load_recent.push(sample);
             self.load_recent
                 .retain(|s| s.t + reserve::RECENT_SECS >= sample.t);
-            self.watch_reserve();
             // After handle(), so the gauge has counted this poll.
             self.handle(s);
             sample.counted_pct = self.counted_charge();
@@ -426,15 +427,18 @@ impl Monitor {
                     .retain(|s| s.t + reserve::HORIZON_SECS >= slot.t);
             }
         }
+        self.watch_reserve();
         self.publish();
     }
 
-    /// Warns once when the inverter's battery is estimated to run low.
+    /// Estimates the charge of the inverter's battery, for the bot too, and
+    /// warns once when it runs low while in use.
     fn watch_reserve(&mut self) {
-        if self.cfg.inverter_battery_ah == 0
-            || self.supply.detector.since().is_none()
-            || self.reserve_at.is_some_and(|t| t.elapsed() < RESERVE_EVERY)
-        {
+        if self.cfg.inverter_battery_ah == 0 {
+            self.reserve = None;
+            return;
+        }
+        if self.reserve_at.is_some_and(|t| t.elapsed() < RESERVE_EVERY) {
             return;
         }
         self.reserve_at = Some(Instant::now());
@@ -449,11 +453,13 @@ impl Monitor {
             recent: &self.load_recent,
         };
         let bms = Bms::load(&self.cfg);
-        let Some(r) = reserve::estimate(&self.cfg, &periods, &lights, &loads, bms.as_ref(), now)
-        else {
+        self.reserve =
+            reserve::estimate(&self.cfg, &periods, &lights, &loads, bms.as_ref(), now);
+        let Some(r) = self.reserve else {
             return;
         };
-        if r.low() && !self.reserve_low {
+        let in_use = self.supply.detector.since().is_some();
+        if r.low() && in_use && !self.reserve_low {
             let left = events::duration_text(r.minutes as i64 * 60);
             let text = format!(
                 "акумулятор інвертора розряджається: {}, вистачить приблизно на {left}",
@@ -797,6 +803,7 @@ impl Monitor {
                 .detector
                 .since()
                 .filter(|_| connected && !on_battery),
+            reserve: self.reserve,
         });
     }
 

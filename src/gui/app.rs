@@ -1358,7 +1358,7 @@ impl GuiApp {
                     );
                     ui.label(
                         RichText::new(
-                            "Команди в чаті з ботом: /status, /shutdown, /hibernate, /cancel. \
+                            "Команди в чаті з ботом: /status, /inverter, /shutdown, /hibernate, /cancel. \
                              Вимкнення й гібернація просять підтвердження. Щоб прив'язати \
                              інший акаунт, надішліть боту /unlink.",
                         )

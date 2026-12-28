@@ -5,6 +5,8 @@
 //! settings say about the battery and the other consumers, starting from the
 //! last charge known: from the BMS or read by the user off the battery's app.
 
+use serde::{Deserialize, Serialize};
+
 use crate::bms::{Bms, IDLE_A};
 use crate::channel::{fill, Light};
 use crate::config::Config;
@@ -25,7 +27,7 @@ const FRESH_SECS: u64 = 120;
 /// Without current from this charge on, the battery is full.
 const FULL_PCT: f32 = 95.0;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Reserve {
     pub pct: f32,
     /// How long it lasts at the present consumption.
