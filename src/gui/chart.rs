@@ -41,6 +41,8 @@ pub enum Period {
 /// The chosen period, and for `Period::Date` the day and its calendar.
 pub struct PeriodPick {
     pub period: Period,
+    /// The plots of the inverter's battery instead of those of the UPS.
+    inverter: bool,
     /// Local days since 1970-01-01; none means today.
     day: Option<i64>,
     calendar_open: bool,
@@ -52,6 +54,7 @@ impl Default for PeriodPick {
     fn default() -> Self {
         PeriodPick {
             period: Period::Hour1,
+            inverter: false,
             day: None,
             calendar_open: false,
             calendar_month: (1970, 1),
@@ -633,8 +636,23 @@ pub fn show(
 ) {
     let ups_power_w = cfg.ups_power_w;
     let items: Vec<(Period, &str)> = Period::ALL.iter().map(|&p| (p, p.label())).collect();
-    crate::theme::segmented(ui, &mut pick.period, &items);
+    let wide = ui.available_width() >= crate::theme::WIDE_MIN;
+    // Without a board there is nothing to choose from.
+    let with_board = !cfg.inverter_bms_host.is_empty();
+    let sources = [(false, "ДБЖ"), (true, "Інвертор")];
+    if with_board && !wide {
+        crate::theme::segmented(ui, &mut pick.inverter, &sources);
+        ui.add_space(crate::theme::GAP);
+    }
+    ui.horizontal(|ui| {
+        if with_board && wide {
+            crate::theme::segmented(ui, &mut pick.inverter, &sources);
+            ui.add_space(crate::theme::GAP);
+        }
+        crate::theme::segmented(ui, &mut pick.period, &items);
+    });
     ui.add_space(crate::theme::GAP);
+    let inverter_plots = with_board && pick.inverter;
 
     let (samples, archive) = (&history.samples[..], &history.archive[..]);
     // Older than the detailed history: the archive's 5-minute means.
@@ -689,16 +707,12 @@ pub fn show(
     // Each plot sits in a card: title row with the move buttons, padding,
     // border and a gap below.
     let chrome = 20.0 + 2.0 + ui.spacing().item_spacing.y + 2.0 * 16.0 + 2.0 + crate::theme::GAP;
-    // A wide window shows the plots two per row, in reading order.
-    let cols = if ui.available_width() >= crate::theme::WIDE_MIN {
-        2
-    } else {
-        1
-    };
-    // Places in `order` of the plots shown: the inverter's need a board.
-    let with_board = !cfg.inverter_bms_host.is_empty();
+    // A wide window shows the plots two per row, in reading order. The few of
+    // the inverter fit one under another, over the same time axis.
+    let cols = if wide && !inverter_plots { 2 } else { 1 };
+    // Places in `order` of the plots shown.
     let shown: Vec<usize> = (0..order.len())
-        .filter(|&i| with_board || !order[i].of_inverter())
+        .filter(|&i| order[i].of_inverter() == inverter_plots)
         .collect();
     let bms = within(&history.bms, from, to);
     let rows = shown.len().div_ceil(cols) as f32;
@@ -709,7 +723,7 @@ pub fn show(
         } else {
             0.0
         };
-    let height = ((ui.available_height() - rows * row_chrome) / rows).max(120.0);
+    let height = ((ui.available_height() - rows * row_chrome) / rows).max(100.0);
     let mut moved: Option<(usize, usize)> = None;
     let inverter: Vec<(u64, u64)> = history
         .supply
@@ -805,7 +819,7 @@ pub fn show(
         Kind::InverterCharge => plot(
             ui,
             kind,
-            "Інвертор: заряд, %",
+            "Заряд, %",
             |y| format!("{y:.0} %"),
             20.0,
             &[Series {
@@ -818,7 +832,7 @@ pub fn show(
         Kind::InverterPower => plot(
             ui,
             kind,
-            "Інвертор: потужність акумулятора з BMS, Вт",
+            "Потужність, Вт (лише акумулятор із BMS)",
             // Whole watts, and never "-0".
             |y| match y.round() as i64 {
                 0 => "0 Вт".into(),
@@ -835,7 +849,7 @@ pub fn show(
         Kind::InverterVoltage => plot(
             ui,
             kind,
-            "Інвертор: напруга акумулятора, В",
+            "Напруга, В",
             |y| format!("{y:.2} В"),
             1.0,
             &[Series {
@@ -1061,6 +1075,10 @@ fn plot<S: Timed>(
         // Charge never exceeds 100 %, so the axis stops there.
         let y_range = if matches!(kind, Kind::Charge | Kind::InverterCharge) {
             *y_range.start()..=y_range.end().min(101.0)
+        } else if kind == Kind::InverterPower {
+            // Charging and discharging are told by the side of the zero line.
+            let half = min_span / 2.0;
+            y_range.start().min(-half)..=y_range.end().max(half)
         } else {
             y_range
         };
