@@ -506,12 +506,14 @@ impl eframe::App for GuiApp {
                 }
                 Tab::Inverter => {
                     let bms = bms_of(&view, &self.saved);
+                    let mains =
+                        !summary.inverter && summary.status.as_ref().is_some_and(|s| !s.on_battery());
                     let to_settings = egui::ScrollArea::vertical()
                         .id_salt("inverter")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let now = snapshot::unix_now();
-                            inverter::tab(ui, bms, &self.saved, summary.reserve, now)
+                            inverter::tab(ui, bms, &self.saved, summary.reserve, mains, now)
                         })
                         .inner;
                     if to_settings {

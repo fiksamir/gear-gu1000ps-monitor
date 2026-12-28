@@ -32,12 +32,15 @@ fn weak(text: impl Into<String>) -> RichText {
     RichText::new(text).color(theme::WEAK)
 }
 
+/// `mains`: the UPS is fed from the mains. The inverter then only charges or
+/// is unplugged, and the board, powered from it, may be off with it.
 /// Returns true when the user wants the settings.
 pub fn tab(
     ui: &mut egui::Ui,
     bms: Option<&Bms>,
     cfg: &Config,
     reserve: Option<Reserve>,
+    mains: bool,
     now: u64,
 ) -> bool {
     let Some(bms) = bms else {
@@ -45,26 +48,32 @@ pub fn tab(
     };
     let fresh = bms.is_fresh(now);
     let b = &bms.battery;
+    // The detection of the inverter takes minutes; the current tells at once.
+    let mains = mains && !(fresh && b.amps <= -IDLE_A);
     if !fresh {
         theme::card(ui, "", |ui| {
-            let text = "Плата біля акумулятора давно не передавала нових даних. Нижче останні отримані, а заряд — оцінка.";
-            ui.label(RichText::new(text).color(Level::Warn.color()));
+            if mains {
+                ui.label(weak("Плата не на зв'язку: мабуть, інвертор вимкнено з мережі. Поки є світло, це нормально. Нижче останні отримані дані, а заряд — оцінка."));
+            } else {
+                let text = "Плата біля акумулятора давно не передавала нових даних. Нижче останні отримані, а заряд — оцінка.";
+                ui.label(RichText::new(text).color(Level::Warn.color()));
+            }
         });
     }
     let age = now.saturating_sub(bms.read_at);
     if ui.available_width() >= theme::WIDE_MIN {
         ui.columns(2, |cols| {
-            charge_card(&mut cols[0], b, reserve, fresh, age);
-            whole_card(&mut cols[0], b, cfg, reserve);
+            charge_card(&mut cols[0], b, reserve, (fresh, mains), age);
+            whole_card(&mut cols[0], b, cfg, reserve, mains);
             power_tiles(&mut cols[1], b, cfg);
             cells_card(&mut cols[1], b);
             health_card(&mut cols[1], bms);
         });
     } else {
-        charge_card(ui, b, reserve, fresh, age);
+        charge_card(ui, b, reserve, (fresh, mains), age);
         power_tiles(ui, b, cfg);
         cells_card(ui, b);
-        whole_card(ui, b, cfg, reserve);
+        whole_card(ui, b, cfg, reserve, mains);
         health_card(ui, bms);
     }
     false
@@ -95,12 +104,20 @@ fn no_data(ui: &mut egui::Ui, cfg: &Config, reserve: Option<Reserve>) -> bool {
 }
 
 /// The charge as an arc, what is left in the battery and its switches.
-fn charge_card(ui: &mut egui::Ui, b: &Battery, reserve: Option<Reserve>, fresh: bool, age: u64) {
+fn charge_card(
+    ui: &mut egui::Ui,
+    b: &Battery,
+    reserve: Option<Reserve>,
+    (fresh, mains): (bool, bool),
+    age: u64,
+) {
     theme::card(ui, "ЗАРЯД", |ui| {
         let estimate = reserve.filter(|r| !fresh && !r.measured);
         let pct = estimate.map_or(b.pct as f32, |r| r.pct);
         let value = estimate.map_or(format!("{} %", b.pct), Reserve::pct_text);
-        let state = if !fresh {
+        let state = if !fresh && mains {
+            ("плата вимкнена", theme::WEAK)
+        } else if !fresh {
             ("немає свіжих даних", Level::Warn.color())
         } else if b.amps >= IDLE_A {
             ("заряджається", Level::Ok.color())
@@ -282,7 +299,7 @@ fn cells_card(ui: &mut egui::Ui, b: &Battery) {
 }
 
 /// All batteries of the inverter together, not only the one with the BMS.
-fn whole_card(ui: &mut egui::Ui, b: &Battery, cfg: &Config, reserve: Option<Reserve>) {
+fn whole_card(ui: &mut egui::Ui, b: &Battery, cfg: &Config, reserve: Option<Reserve>, mains: bool) {
     theme::card(ui, "УВЕСЬ ІНВЕРТОР", |ui| {
         let Some(r) = reserve else {
             ui.label(weak(
@@ -290,11 +307,15 @@ fn whole_card(ui: &mut egui::Ui, b: &Battery, cfg: &Config, reserve: Option<Rese
             ));
             return;
         };
-        ui.horizontal(|ui| {
-            let watts = format!("~{} Вт", r.total_w);
-            ui.label(RichText::new(watts).size(23.0).strong());
-            ui.label(weak("загальне споживання, оцінка"));
-        });
+        if mains {
+            ui.label("Зараз усе живиться від мережі, не від інвертора.");
+        } else {
+            ui.horizontal(|ui| {
+                let watts = format!("~{} Вт", r.total_w);
+                ui.label(RichText::new(watts).size(23.0).strong());
+                ui.label(weak("загальне споживання, оцінка"));
+            });
+        }
         match r.full_in {
             Some(0) => {
                 ui.label(RichText::new("Заряджено").strong().color(Level::Ok.color()));
@@ -308,11 +329,21 @@ fn whole_card(ui: &mut egui::Ui, b: &Battery, cfg: &Config, reserve: Option<Rese
             None => {}
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label("Без світла вистачить приблизно на");
+            ui.label(if mains {
+                "Якщо світло зникне, вистачить приблизно на"
+            } else {
+                "Вистачить приблизно на"
+            });
             ui.label(RichText::new(duration_text(r.minutes as i64 * 60)).strong());
         });
+        let when = if mains {
+            "без світла"
+        } else {
+            "зараз"
+        };
         ui.label(weak(format!(
-            "Споживання: ДБЖ ~{} Вт за його показниками, решта ~{} Вт з налаштувань. Загальна ємність {} А·год.",
+            "Споживання {when} ~{} Вт: ДБЖ ~{} Вт за його показниками, решта ~{} Вт з налаштувань. Загальна ємність {} А·год.",
+            r.total_w,
             r.ups_w,
             r.total_w.saturating_sub(r.ups_w),
             cfg.inverter_battery_ah
