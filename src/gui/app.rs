@@ -468,7 +468,7 @@ impl eframe::App for GuiApp {
                             &mut self.period,
                             &mut self.chart_order,
                             summary.nominal,
-                            self.saved.ups_power_w,
+                            &self.saved,
                             snapshot::unix_now(),
                         );
                     }

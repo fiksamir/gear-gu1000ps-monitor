@@ -11,6 +11,8 @@ use egui_plot::{
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
+use gear_ups::bms::{self, FRESH_SECS};
+use gear_ups::config::Config;
 use gear_ups::history::{Reader, Sample, ARCHIVE_SECS, GAP_SECS};
 use gear_ups::supply::Source;
 
@@ -104,17 +106,40 @@ impl Period {
 
 type Segment = Vec<[f64; 2]>;
 
+/// A reading with its time, from the UPS or from the BMS.
+trait Timed {
+    fn time(&self) -> u64;
+}
+
+impl Timed for Sample {
+    fn time(&self) -> u64 {
+        self.t
+    }
+}
+
+impl Timed for bms::Point {
+    fn time(&self) -> u64 {
+        self.t
+    }
+}
+
+/// Those from `from` to `to`; the readings are in order of time.
+fn within<S: Timed>(all: &[S], from: u64, to: u64) -> &[S] {
+    let first = all.partition_point(|s| s.time() < from);
+    &all[first..all.partition_point(|s| s.time() <= to).max(first)]
+}
+
 /// Splits samples from `from` on into unbroken segments (a gap longer than
-/// `GAP_SECS` starts a new one) and thins each to the mean per `bucket`
+/// `gap` starts a new one) and thins each to the mean per `bucket`
 /// seconds. Non-finite values break the line too.
 /// X is local time in seconds (`t + offset`).
-fn segments(
-    samples: &[Sample],
+fn segments<S: Timed>(
+    samples: &[S],
     from: u64,
     bucket: u64,
     offset: i64,
     gap: u64,
-    value: impl Fn(&Sample) -> f32,
+    value: impl Fn(&S) -> f32,
 ) -> Vec<Segment> {
     /// Bucket id, sum of x, sum of y, sample count.
     type Acc = (u64, f64, f64, f64);
@@ -128,21 +153,21 @@ fn segments(
     let mut out: Vec<Segment> = Vec::new();
     let mut cur: Option<Acc> = None;
     let mut prev_t: Option<u64> = None;
-    let start = samples.partition_point(|s| s.t < from);
+    let start = samples.partition_point(|s| s.time() < from);
     for s in &samples[start..] {
-        let v = value(s);
+        let (t, v) = (s.time(), value(s));
         if !v.is_finite() {
             flush(&mut out, cur.take());
             prev_t = None;
             continue;
         }
-        if prev_t.is_none_or(|p| s.t.saturating_sub(p) > gap) {
+        if prev_t.is_none_or(|p| t.saturating_sub(p) > gap) {
             flush(&mut out, cur.take());
             out.push(Vec::new());
         }
-        prev_t = Some(s.t);
-        let pt = [(s.t as i64 + offset) as f64, v as f64];
-        let id = s.t / bucket;
+        prev_t = Some(t);
+        let pt = [(t as i64 + offset) as f64, v as f64];
+        let id = t / bucket;
         match &mut cur {
             Some((b, x, y, n)) if *b == id => {
                 *x += pt[0];
@@ -501,10 +526,10 @@ fn time_steps(input: GridInput) -> [f64; 3] {
     ]
 }
 
-struct Series {
+struct Series<S> {
     name: &'static str,
     color: Color32,
-    value: fn(&Sample) -> f32,
+    value: fn(&S) -> f32,
 }
 
 /// One of the stacked plots; the user can reorder them.
@@ -515,16 +540,31 @@ pub enum Kind {
     Battery,
     Charge,
     Temperature,
+    /// The inverter battery with the BMS.
+    InverterCharge,
+    InverterPower,
+    InverterVoltage,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 8] = [
         Kind::Voltage,
         Kind::Load,
         Kind::Battery,
         Kind::Charge,
         Kind::Temperature,
+        Kind::InverterCharge,
+        Kind::InverterPower,
+        Kind::InverterVoltage,
     ];
+
+    /// Drawn from the readings of the BMS, not of the UPS.
+    fn of_inverter(self) -> bool {
+        matches!(
+            self,
+            Kind::InverterCharge | Kind::InverterPower | Kind::InverterVoltage
+        )
+    }
 
     fn key(self) -> &'static str {
         match self {
@@ -533,6 +573,9 @@ impl Kind {
             Kind::Battery => "battery",
             Kind::Charge => "charge",
             Kind::Temperature => "temperature",
+            Kind::InverterCharge => "inverter_charge",
+            Kind::InverterPower => "inverter_power",
+            Kind::InverterVoltage => "inverter_voltage",
         }
     }
 }
@@ -585,9 +628,10 @@ pub fn show(
     pick: &mut PeriodPick,
     order: &mut [Kind],
     nominal_battery_v: f32,
-    ups_power_w: u32,
+    cfg: &Config,
     now: u64,
 ) {
+    let ups_power_w = cfg.ups_power_w;
     let items: Vec<(Period, &str)> = Period::ALL.iter().map(|&p| (p, p.label())).collect();
     crate::theme::segmented(ui, &mut pick.period, &items);
     ui.add_space(crate::theme::GAP);
@@ -651,7 +695,13 @@ pub fn show(
     } else {
         1
     };
-    let rows = order.len().div_ceil(cols) as f32;
+    // Places in `order` of the plots shown: the inverter's need a board.
+    let with_board = !cfg.inverter_bms_host.is_empty();
+    let shown: Vec<usize> = (0..order.len())
+        .filter(|&i| with_board || !order[i].of_inverter())
+        .collect();
+    let bms = within(&history.bms, from, to);
+    let rows = shown.len().div_ceil(cols) as f32;
     // `ui.columns` adds its own spacing below each row.
     let row_chrome = chrome
         + if cols > 1 {
@@ -667,7 +717,7 @@ pub fn show(
         .filter(|p| p.source == Source::Inverter)
         .map(|p| (p.from, p.to))
         .collect();
-    let draw = |ui: &mut egui::Ui, kind: Kind, ctx: PlotCtx| match kind {
+    let draw = |ui: &mut egui::Ui, kind: Kind, ctx: PlotCtx<Sample>| match kind {
         Kind::Voltage => plot(
             ui,
             kind,
@@ -678,12 +728,12 @@ pub fn show(
                 Series {
                     name: "Вхід",
                     color: blue,
-                    value: |s| s.input_v,
+                    value: |s: &Sample| s.input_v,
                 },
                 Series {
                     name: "Вихід",
                     color: Level::Ok.color(),
-                    value: |s| s.output_v,
+                    value: |s: &Sample| s.output_v,
                 },
             ],
             ctx,
@@ -702,7 +752,7 @@ pub fn show(
             &[Series {
                 name: "Навантаження",
                 color: Color32::from_rgb(171, 71, 188),
-                value: |s| s.load_pct,
+                value: |s: &Sample| s.load_pct,
             }],
             ctx,
         ),
@@ -715,7 +765,7 @@ pub fn show(
             &[Series {
                 name: "Батарея",
                 color: Level::Warn.color(),
-                value: |s| s.battery_v,
+                value: |s: &Sample| s.battery_v,
             }],
             ctx,
         ),
@@ -729,12 +779,12 @@ pub fn show(
                 Series {
                     name: "Заряд (розрахунок)",
                     color: Color32::from_rgb(67, 160, 71),
-                    value: |s| s.counted_pct,
+                    value: |s: &Sample| s.counted_pct,
                 },
                 Series {
                     name: "Заряд (від ДБЖ)",
                     color: crate::theme::WEAK,
-                    value: |s| s.charge_pct,
+                    value: |s: &Sample| s.charge_pct,
                 },
             ],
             ctx,
@@ -748,20 +798,64 @@ pub fn show(
             &[Series {
                 name: "Температура",
                 color: Color32::from_rgb(0, 150, 136),
-                value: |s| s.temp_c,
+                value: |s: &Sample| s.temp_c,
             }],
             ctx,
+        ),
+        Kind::InverterCharge => plot(
+            ui,
+            kind,
+            "Інвертор: заряд, %",
+            |y| format!("{y:.0} %"),
+            20.0,
+            &[Series {
+                name: "Заряд за BMS",
+                color: Color32::from_rgb(67, 160, 71),
+                value: |p: &bms::Point| p.pct,
+            }],
+            ctx.of(bms),
+        ),
+        Kind::InverterPower => plot(
+            ui,
+            kind,
+            "Інвертор: потужність акумулятора з BMS, Вт",
+            // Whole watts, and never "-0".
+            |y| match y.round() as i64 {
+                0 => "0 Вт".into(),
+                w => format!("{w:+} Вт"),
+            },
+            100.0,
+            &[Series {
+                name: "+ заряджання, − розряджання",
+                color: Color32::from_rgb(171, 71, 188),
+                value: |p: &bms::Point| p.volts * p.amps,
+            }],
+            ctx.of(bms),
+        ),
+        Kind::InverterVoltage => plot(
+            ui,
+            kind,
+            "Інвертор: напруга акумулятора, В",
+            |y| format!("{y:.2} В"),
+            1.0,
+            &[Series {
+                name: "Напруга",
+                color: Level::Warn.color(),
+                value: |p: &bms::Point| p.volts,
+            }],
+            ctx.of(bms),
         ),
     };
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let last = order.len() - 1;
+            let last = shown.len() - 1;
             let mut cell = |ui: &mut egui::Ui, i: usize| {
                 let ctx = PlotCtx {
                     span,
                     samples,
                     older,
+                    gap: GAP_SECS,
                     height,
                     from,
                     bucket,
@@ -772,19 +866,19 @@ pub fn show(
                     can_up: i > 0,
                     can_down: i < last,
                 };
-                match draw(ui, order[i], ctx) {
-                    Some(Move::Up) => moved = Some((i, i - 1)),
-                    Some(Move::Down) => moved = Some((i, i + 1)),
+                match draw(ui, order[shown[i]], ctx) {
+                    Some(Move::Up) => moved = Some((shown[i], shown[i - 1])),
+                    Some(Move::Down) => moved = Some((shown[i], shown[i + 1])),
                     None => {}
                 }
             };
-            for first in (0..order.len()).step_by(cols) {
+            for first in (0..shown.len()).step_by(cols) {
                 if cols == 1 {
                     cell(ui, first);
                 } else {
                     ui.columns(cols, |c| {
                         for (j, ui) in c.iter_mut().enumerate() {
-                            if first + j < order.len() {
+                            if first + j < shown.len() {
                                 cell(ui, first + j);
                             }
                         }
@@ -803,11 +897,13 @@ enum Move {
     Down,
 }
 
-struct PlotCtx<'a> {
+struct PlotCtx<'a, S> {
     span: u64,
-    samples: &'a [Sample],
+    samples: &'a [S],
     /// Archive means from before `samples` begin.
-    older: &'a [Sample],
+    older: &'a [S],
+    /// `samples` further apart than this are not joined.
+    gap: u64,
     height: f32,
     from: u64,
     bucket: u64,
@@ -820,9 +916,30 @@ struct PlotCtx<'a> {
     can_down: bool,
 }
 
+impl<'a> PlotCtx<'a, Sample> {
+    /// The same plot place for the readings of the BMS, a minute apart.
+    fn of(self, samples: &'a [bms::Point]) -> PlotCtx<'a, bms::Point> {
+        PlotCtx {
+            samples,
+            older: &[],
+            gap: FRESH_SECS,
+            span: self.span,
+            height: self.height,
+            from: self.from,
+            bucket: self.bucket,
+            offset: self.offset,
+            x_range: self.x_range,
+            labels: self.labels,
+            inverter: self.inverter,
+            can_up: self.can_up,
+            can_down: self.can_down,
+        }
+    }
+}
+
 /// Y range that fits every line of the period, at least `min_span` tall so
 /// small jitter is not blown up, with headroom for the value labels.
-fn fit_y(lines: &[(&Series, Vec<Segment>)], min_span: f64) -> RangeInclusive<f64> {
+fn fit_y<S>(lines: &[(&Series<S>, Vec<Segment>)], min_span: f64) -> RangeInclusive<f64> {
     let ys = lines
         .iter()
         .flat_map(|(_, segs)| segs.iter().flatten().map(|p| p[1]));
@@ -860,14 +977,14 @@ fn value_at(points: &[[f64; 2]], x: f64, tolerance: f64) -> Option<f64> {
 }
 
 /// Draws one plot card and returns the move the user asked for, if any.
-fn plot(
+fn plot<S: Timed>(
     ui: &mut egui::Ui,
     kind: Kind,
     title: &str,
     value_text: impl Fn(f64) -> String + Clone + 'static,
     min_span: f64,
-    series: &[Series],
-    c: PlotCtx<'_>,
+    series: &[Series<S>],
+    c: PlotCtx<'_, S>,
 ) -> Option<Move> {
     let mut mv = None;
     crate::theme::card(ui, "", |ui| {
@@ -890,7 +1007,7 @@ fn plot(
                 }
             });
         });
-        let lines: Vec<(&Series, Vec<Segment>)> = series
+        let lines: Vec<(&Series<S>, Vec<Segment>)> = series
             .iter()
             .map(|s| {
                 let mut segs = segments(
@@ -902,7 +1019,7 @@ fn plot(
                     s.value,
                 );
                 segs.extend(segments(
-                    c.samples, c.from, c.bucket, c.offset, GAP_SECS, s.value,
+                    c.samples, c.from, c.bucket, c.offset, c.gap, s.value,
                 ));
                 let segs = if c.span > 2 * DAY as u64 {
                     // Long periods are short stretches between PC-off gaps;
@@ -928,9 +1045,21 @@ fn plot(
                 (s, segs)
             })
             .collect();
+        if lines.iter().all(|(_, segs)| segs.is_empty()) {
+            let size = egui::Vec2::new(ui.available_width(), c.height);
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "За цей період даних немає",
+                egui::FontId::proportional(14.5),
+                crate::theme::WEAK,
+            );
+            return;
+        }
         let y_range = fit_y(&lines, min_span);
         // Charge never exceeds 100 %, so the axis stops there.
-        let y_range = if kind == Kind::Charge {
+        let y_range = if matches!(kind, Kind::Charge | Kind::InverterCharge) {
             *y_range.start()..=y_range.end().min(101.0)
         } else {
             y_range
@@ -943,7 +1072,7 @@ fn plot(
             .collect();
         // Nearest sample counts only within a bucket or a polling gap.
         let step = if c.older.is_empty() {
-            GAP_SECS
+            c.gap
         } else {
             ARCHIVE_SECS
         };
@@ -1177,7 +1306,7 @@ mod tests {
         let s = Series {
             name: "t",
             color: Color32::BLACK,
-            value: |s| s.temp_c,
+            value: |s: &Sample| s.temp_c,
         };
         let r = fit_y(&[(&s, vec![vec![[0.0, 44.0], [1.0, 46.0]]])], 10.0);
         assert!(*r.start() < 40.0 && *r.end() > 50.0, "{r:?}");
@@ -1195,6 +1324,16 @@ mod tests {
     }
 
     #[test]
+    fn picks_a_range() {
+        let all: Vec<Sample> = (0..10).map(|t| sample(t * 60, 1.0)).collect();
+        let times = |from, to| -> Vec<u64> {
+            within(&all, from, to).iter().map(|s| s.t).collect()
+        };
+        assert_eq!(times(60, 180), [60, 120, 180]);
+        assert!(times(900, 2_000).is_empty() && times(61, 100).is_empty());
+    }
+
+    #[test]
     fn restores_chart_order() {
         assert_eq!(
             parse_order("temperature, load,bogus,load"),
@@ -1203,7 +1342,10 @@ mod tests {
                 Kind::Load,
                 Kind::Voltage,
                 Kind::Battery,
-                Kind::Charge
+                Kind::Charge,
+                Kind::InverterCharge,
+                Kind::InverterPower,
+                Kind::InverterVoltage
             ]
         );
         assert_eq!(parse_order(""), Kind::ALL.to_vec());

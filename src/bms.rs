@@ -1,7 +1,11 @@
 //! What the BMS of the inverter's battery says, read over Wi-Fi from a board
-//! next to it (see `firmware/`). Kept in `%ProgramData%\GearUps\bms.json`.
+//! next to it (see `firmware/`). Kept in `%ProgramData%\GearUps\bms.json`;
+//! every reading also goes to `bms-history.csv` for the charts, which at
+//! `MAX_BYTES` becomes `bms-history.csv.old`. Line format:
+//! `unix_secs,pct,volts,amps,temp_c`, the last one empty without a sensor.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,12 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::feed;
+use crate::history::read_from;
 use crate::snapshot::unix_now;
 use crate::winutil::data_dir;
 
 const REFRESH: Duration = Duration::from_secs(60);
 /// A reading older than this no longer tells the present charge.
 pub const FRESH_SECS: u64 = 5 * 60;
+/// More than half a year of readings, even if the board is never off.
+const MAX_BYTES: u64 = 8_000_000;
+/// The age of a reading comes in whole seconds: closer than this is the same.
+const SAME_SECS: u64 = 3;
 /// Less current than this is none: neither charging nor discharging.
 pub const IDLE_A: f32 = 0.2;
 
@@ -42,6 +51,93 @@ pub struct Battery {
     /// How well the board hears the BMS, dBm.
     #[serde(default)]
     pub rssi: i32,
+}
+
+/// One reading in the history.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub t: u64,
+    pub pct: f32,
+    pub volts: f32,
+    /// Positive while charging.
+    pub amps: f32,
+    /// NaN without a sensor.
+    pub temp_c: f32,
+}
+
+impl Point {
+    fn of(b: &Bms) -> Point {
+        Point {
+            t: b.read_at,
+            pct: b.battery.pct as f32,
+            volts: b.battery.volts,
+            amps: b.battery.amps,
+            temp_c: b.battery.temps_c.first().copied().unwrap_or(f32::NAN),
+        }
+    }
+
+    fn to_line(self) -> String {
+        let temp = if self.temp_c.is_finite() {
+            format!("{:.1}", self.temp_c)
+        } else {
+            String::new()
+        };
+        format!(
+            "{},{:.0},{:.2},{:.2},{temp}\n",
+            self.t, self.pct, self.volts, self.amps
+        )
+    }
+
+    fn parse(line: &str) -> Option<Point> {
+        let mut f = line.trim().split(',');
+        let mut next = || f.next();
+        Some(Point {
+            t: next()?.parse().ok()?,
+            pct: next()?.parse().ok()?,
+            volts: next()?.parse().ok()?,
+            amps: next()?.parse().ok()?,
+            temp_c: next().and_then(|v| v.parse().ok()).unwrap_or(f32::NAN),
+        })
+    }
+}
+
+fn history_path() -> PathBuf {
+    data_dir().join("bms-history.csv")
+}
+
+fn old_history_path() -> PathBuf {
+    data_dir().join("bms-history.csv.old")
+}
+
+/// Appends a reading. Without it only the charts are poorer, so errors are
+/// ignored.
+fn append(p: Point) {
+    let path = history_path();
+    if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
+        let _ = fs::rename(&path, old_history_path());
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(p.to_line().as_bytes());
+    }
+}
+
+/// Adds what was appended to the history since `offset`; reloads everything
+/// after a rotation. Returns true if `points` changed.
+pub fn follow(offset: &mut u64, points: &mut Vec<Point>) -> bool {
+    let path = history_path();
+    let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if len == *offset {
+        return false;
+    }
+    if len < *offset || *offset == 0 {
+        *offset = 0;
+        points.clear();
+        let _ = read_from(&old_history_path(), 0, Point::parse, points);
+    }
+    if let Ok(read) = read_from(&path, *offset, Point::parse, points) {
+        *offset += read;
+    }
+    true
 }
 
 /// The board's answer. Nulls until it has reached the BMS.
@@ -166,7 +262,12 @@ fn update(host: &String) -> Result<(), String> {
         .read_to_string()
         .map_err(|e| e.to_string())?;
     let bms = parse(&text, host, unix_now())?;
+    let known = Bms::load_any()
+        .is_some_and(|b| b.host == bms.host && b.read_at.abs_diff(bms.read_at) <= SAME_SECS);
     bms.save().map_err(|e| e.to_string())?;
+    if !known {
+        append(Point::of(&bms));
+    }
     if bms.is_fresh(unix_now()) {
         Ok(())
     } else {
@@ -218,6 +319,18 @@ mod tests {
         assert!(!b.is_of(&cfg) && !Bms::default().is_of(&cfg));
         cfg.inverter_bms_host = "gear-bms.local".into();
         assert!(b.is_of(&cfg));
+    }
+
+    #[test]
+    fn history_lines_round_trip() {
+        let mut b = parse(ANSWER, "h", 1_000).unwrap();
+        let p = Point::of(&b);
+        assert_eq!(p.to_line(), "989,99,13.54,-1.50,19.2\n");
+        assert_eq!(Point::parse(&p.to_line()), Some(p));
+        b.battery.temps_c.clear();
+        let bare = Point::parse(&Point::of(&b).to_line()).unwrap();
+        assert!(bare.temp_c.is_nan() && bare.amps == -1.5);
+        assert_eq!(Point::parse("989,99"), None);
     }
 
     #[test]

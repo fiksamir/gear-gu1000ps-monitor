@@ -12,6 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::bms;
 use crate::inverter::{self, Detector};
 use crate::protocol::Status;
 use crate::supply::{self, Period, Tracker};
@@ -226,6 +227,9 @@ pub struct Reader {
     recorded_len: u64,
     /// The recorded periods and, after them, those of `tracker`.
     pub supply: Vec<Period>,
+    bms_offset: u64,
+    /// Readings of the inverter battery's BMS, oldest first.
+    pub bms: Vec<bms::Point>,
 }
 
 impl Reader {
@@ -246,7 +250,7 @@ impl Reader {
             changed = true;
         }
         if len > self.offset {
-            if let Ok(consumed) = read_from(&path(), self.offset, &mut self.samples) {
+            if let Ok(consumed) = read_from(&path(), self.offset, Sample::parse, &mut self.samples) {
                 self.offset += consumed;
                 changed |= consumed > 0;
             }
@@ -260,6 +264,7 @@ impl Reader {
         if changed {
             self.track();
         }
+        changed |= bms::follow(&mut self.bms_offset, &mut self.bms);
         let path = archive_path();
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if len < self.archive_offset {
@@ -268,7 +273,7 @@ impl Reader {
             changed = true;
         }
         if len > self.archive_offset {
-            if let Ok(consumed) = read_from(&path, self.archive_offset, &mut self.archive) {
+            if let Ok(consumed) = read_from(&path, self.archive_offset, Sample::parse, &mut self.archive) {
                 self.archive_offset += consumed;
                 changed |= consumed > 0;
             }
@@ -295,7 +300,12 @@ impl Reader {
 
 /// Parses complete lines from `offset` on; returns how many bytes it used
 /// (a trailing line still being written is left for next time).
-fn read_from(path: &Path, offset: u64, out: &mut Vec<Sample>) -> std::io::Result<u64> {
+pub(crate) fn read_from<T>(
+    path: &Path,
+    offset: u64,
+    parse: fn(&str) -> Option<T>,
+    out: &mut Vec<T>,
+) -> std::io::Result<u64> {
     let mut f = File::open(path)?;
     f.seek(SeekFrom::Start(offset))?;
     let mut buf = Vec::new();
@@ -303,7 +313,11 @@ fn read_from(path: &Path, offset: u64, out: &mut Vec<Sample>) -> std::io::Result
     let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
         return Ok(0);
     };
-    parse_all(&String::from_utf8_lossy(&buf[..end]), out);
+    out.extend(
+        String::from_utf8_lossy(&buf[..end])
+            .lines()
+            .filter_map(parse),
+    );
     Ok(end as u64)
 }
 
