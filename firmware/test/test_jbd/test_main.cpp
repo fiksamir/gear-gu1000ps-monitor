@@ -93,10 +93,25 @@ static void refuses_too_much() {
   TEST_ASSERT_TRUE(a.push(big, sizeof(big)) == Result::Bad);
 }
 
-static void request_has_a_valid_checksum() {
-  const uint8_t* r = READ_BASIC;
-  TEST_ASSERT_EQUAL_HEX8(0xA5, r[1]);
-  TEST_ASSERT_EQUAL_HEX16(0, (uint16_t)(r[2] + r[3] + (r[4] << 8 | r[5])));
+static void reads_cells() {
+  // 3389, 3386, 3388 and 3387 mV.
+  uint8_t f[] = {0xDD, 0x04, 0x00, 0x08, 0x0D, 0x3D, 0x0D, 0x3A, 0x0D, 0x3C, 0x0D, 0x3B, 0xFE, 0xD6, 0x77};
+  Cells c;
+  TEST_ASSERT_TRUE(parse_cells(f, sizeof(f), c));
+  TEST_ASSERT_EQUAL(4, c.count);
+  TEST_ASSERT_EQUAL(3389, c.mv[0]);
+  TEST_ASSERT_EQUAL(3387, c.mv[3]);
+  Basic b;
+  TEST_ASSERT_FALSE(parse_basic(f, sizeof(f), b));
+  f[5]++;
+  TEST_ASSERT_FALSE(parse_cells(f, sizeof(f), c));
+}
+
+static void requests_only_read() {
+  for (const uint8_t* r : {READ_BASIC, READ_CELLS}) {
+    TEST_ASSERT_EQUAL_HEX8(0xA5, r[1]);
+    TEST_ASSERT_EQUAL_HEX16(0, (uint16_t)(r[2] + r[3] + (r[4] << 8 | r[5])));
+  }
 }
 
 void setup() {
@@ -107,7 +122,8 @@ void setup() {
   RUN_TEST(joins_pieces);
   RUN_TEST(refuses_damage);
   RUN_TEST(refuses_too_much);
-  RUN_TEST(request_has_a_valid_checksum);
+  RUN_TEST(reads_cells);
+  RUN_TEST(requests_only_read);
   UNITY_END();
 }
 

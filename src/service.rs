@@ -14,6 +14,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::battery::{self, Gauge};
+use crate::bms::Bms;
 use crate::channel::Channel;
 use crate::config::{self, Config};
 use crate::events;
@@ -80,6 +81,7 @@ fn run_service() -> windows_service::Result<()> {
     };
     crate::schedule::spawn();
     crate::channel::spawn();
+    crate::bms::spawn();
     let monitor = Arc::new(Mutex::new(Monitor::new(cfg, bot)));
 
     let handler_monitor = Arc::clone(&monitor);
@@ -446,14 +448,16 @@ impl Monitor {
             archive: &self.load_slots,
             recent: &self.load_recent,
         };
-        let Some(r) = reserve::estimate(&self.cfg, &periods, &lights, &loads, now) else {
+        let bms = Bms::load(&self.cfg);
+        let Some(r) = reserve::estimate(&self.cfg, &periods, &lights, &loads, bms.as_ref(), now)
+        else {
             return;
         };
         if r.low() && !self.reserve_low {
             let left = events::duration_text(r.minutes as i64 * 60);
             let text = format!(
-                "акумулятор інвертора розряджається: ~{:.0} %, вистачить приблизно на {left}",
-                r.pct
+                "акумулятор інвертора розряджається: {}, вистачить приблизно на {left}",
+                r.pct_text()
             );
             log(&text);
             self.notify(Note::new(format!("🪫 Увага: {text}.")));

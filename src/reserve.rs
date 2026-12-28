@@ -1,9 +1,11 @@
-//! An estimate of the charge of the separate inverter's battery. Nothing
-//! measures it here: it is counted from how long the power was off and on,
-//! the load the UPS reported meanwhile and what the settings say about the
-//! battery and the other consumers, starting from the last charge the user
-//! read off the battery's own app.
+//! The charge of the separate inverter's battery and how long it lasts. The
+//! charge comes from the battery's BMS if there is a board that reads it.
+//! Otherwise, or when the board falls silent, it is counted from how long the
+//! power was off and on, the load the UPS reported meanwhile and what the
+//! settings say about the battery and the other consumers, starting from the
+//! last charge known: from the BMS or read by the user off the battery's app.
 
+use crate::bms::{Bms, IDLE_A};
 use crate::channel::{fill, Light};
 use crate::config::Config;
 use crate::history::{Sample, ARCHIVE_SECS};
@@ -20,6 +22,8 @@ pub const HORIZON_SECS: u64 = 7 * 86_400;
 pub const RECENT_SECS: u64 = 300;
 /// The supply is known now if it was seen this recently.
 const FRESH_SECS: u64 = 120;
+/// Without current from this charge on, the battery is full.
+const FULL_PCT: f32 = 95.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reserve {
@@ -30,8 +34,11 @@ pub struct Reserve {
     pub ups_w: u32,
     /// The same with the other consumers.
     pub total_w: u32,
-    /// Minutes until full, while it charges: the UPS is on the mains.
+    /// Minutes until full, while it charges: the UPS is on the mains, or the
+    /// BMS sees the current. 0 = full.
     pub full_in: Option<u32>,
+    /// The BMS told the charge just now; otherwise it is an estimate.
+    pub measured: bool,
 }
 
 /// The load of the UPS, oldest first.
@@ -79,6 +86,12 @@ impl Reserve {
     pub fn low(self) -> bool {
         self.pct < LOW_PCT
     }
+
+    /// "99 %" from the BMS, "~99 %" for an estimate.
+    pub fn pct_text(self) -> String {
+        let about = if self.measured { "" } else { "~" };
+        format!("{about}{:.0} %", self.pct)
+    }
 }
 
 /// None when no inverter battery is set up.
@@ -87,6 +100,7 @@ pub fn estimate(
     periods: &[Period],
     lights: &[Light],
     loads: &Loads,
+    bms: Option<&Bms>,
     now: u64,
 ) -> Option<Reserve> {
     let capacity_wh = cfg.inverter_battery_ah as f32 * BATTERY_V;
@@ -99,11 +113,14 @@ pub fn estimate(
     let recharge_secs = cfg.inverter_charge_hours as f32 * 3_600.0;
 
     let oldest = now.saturating_sub(HORIZON_SECS);
-    let (from, pct) = if (oldest..=now).contains(&cfg.inverter_read_at) {
-        (cfg.inverter_read_at, cfg.inverter_read_pct as f32)
-    } else {
-        (oldest, 100.0)
-    };
+    let by_user = (cfg.inverter_read_at, cfg.inverter_read_pct as f32);
+    let by_bms = bms.map(|b| (b.read_at, b.battery.pct as f32));
+    let (from, pct) = [Some(by_user), by_bms]
+        .into_iter()
+        .flatten()
+        .filter(|(t, _)| (oldest..=now).contains(t))
+        .max_by_key(|&(t, _)| t)
+        .unwrap_or((oldest, 100.0));
     let seen = periods.iter().filter(|p| p.to > from).map(|p| Light {
         from: p.from.max(from),
         to: p.to.min(now),
@@ -122,24 +139,35 @@ pub fn estimate(
         };
         (pct + change * 100.0).clamp(0.0, 100.0)
     });
+    let fresh = bms.filter(|b| b.is_fresh(now)).map(|b| &b.battery);
+    let pct = fresh.map_or(pct, |b| b.pct as f32);
     let ups_w = loads.now_pct(now) * w_per_pct;
     let total_w = ups_w + other_w;
     let charging = periods
         .last()
         .is_some_and(|p| p.source == Source::Mains && p.to + FRESH_SECS >= now);
+    let charge_mins = ((100.0 - pct) / 100.0 * recharge_secs / 60.0).round() as u32;
+    let full_in = match fresh {
+        Some(b) if b.amps >= IDLE_A => Some(charge_mins),
+        Some(b) if b.amps > -IDLE_A && pct >= FULL_PCT => Some(0),
+        Some(_) => None,
+        None => charging.then_some(charge_mins),
+    };
     Some(Reserve {
         pct,
         // At least something is always on; keeps the time finite.
         minutes: (pct / 100.0 * capacity_ws / total_w.max(10.0) / 60.0) as u32,
         ups_w: ups_w.round() as u32,
         total_w: total_w.round() as u32,
-        full_in: charging.then(|| ((100.0 - pct) / 100.0 * recharge_secs / 60.0).round() as u32),
+        full_in,
+        measured: fresh.is_some(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bms::Battery;
 
     const T: u64 = 2_000_000_000;
 
@@ -176,7 +204,7 @@ mod tests {
             period(-3, -2, Source::Mains),
             period(-2, 0, Source::Inverter),
         ];
-        let r = estimate(&cfg(), &periods, &[], &IDLE, T).unwrap();
+        let r = estimate(&cfg(), &periods, &[], &IDLE, None, T).unwrap();
         assert!((r.pct - 60.0).abs() < 0.1);
         assert!((359..=360).contains(&r.minutes));
         assert!(!r.low());
@@ -190,7 +218,15 @@ mod tests {
             to,
             on: false,
         }];
-        let r = estimate(&cfg(), &[period(-1, 0, Source::Inverter)], &off, &IDLE, T).unwrap();
+        let r = estimate(
+            &cfg(),
+            &[period(-1, 0, Source::Inverter)],
+            &off,
+            &IDLE,
+            None,
+            T,
+        )
+        .unwrap();
         assert!((r.pct - 10.0).abs() < 0.1 && r.low());
     }
 
@@ -200,7 +236,7 @@ mod tests {
         c.inverter_read_at = hours(-1, 0).0;
         c.inverter_read_pct = 50;
         let periods = [period(-5, 0, Source::Inverter)];
-        let r = estimate(&c, &periods, &[], &IDLE, T).unwrap();
+        let r = estimate(&c, &periods, &[], &IDLE, None, T).unwrap();
         assert!((r.pct - 40.0).abs() < 0.1);
     }
 
@@ -235,7 +271,7 @@ mod tests {
             recent: &recent,
         };
         let periods = [period(-4, 0, Source::Inverter)];
-        let r = estimate(&c, &periods, &[], &loads, T).unwrap();
+        let r = estimate(&c, &periods, &[], &loads, None, T).unwrap();
         assert!((r.pct - 40.0).abs() < 0.1);
         assert_eq!((r.ups_w, r.total_w), (384, 512));
         assert!((59..=60).contains(&r.minutes));
@@ -244,20 +280,72 @@ mod tests {
     #[test]
     fn charges_on_the_mains() {
         // Off for 4 hours, then 1 of the 5 hours that charging takes.
-        let mut periods = vec![period(-5, -1, Source::Inverter), period(-1, 0, Source::Mains)];
-        let r = estimate(&cfg(), &periods, &[], &IDLE, T).unwrap();
+        let mut periods = vec![
+            period(-5, -1, Source::Inverter),
+            period(-1, 0, Source::Mains),
+        ];
+        let r = estimate(&cfg(), &periods, &[], &IDLE, None, T).unwrap();
         assert!((r.pct - 80.0).abs() < 0.1);
         assert_eq!(r.full_in, Some(60));
         // The PC was off since: unknown.
-        let later = estimate(&cfg(), &periods, &[], &IDLE, T + 3_600).unwrap();
+        let later = estimate(&cfg(), &periods, &[], &IDLE, None, T + 3_600).unwrap();
         assert_eq!(later.full_in, None);
         periods.push(period(0, 1, Source::Inverter));
-        let off = estimate(&cfg(), &periods, &[], &IDLE, T + 3_600).unwrap();
+        let off = estimate(&cfg(), &periods, &[], &IDLE, None, T + 3_600).unwrap();
         assert_eq!(off.full_in, None);
     }
 
     #[test]
     fn nothing_without_a_battery() {
-        assert_eq!(estimate(&Config::default(), &[], &[], &IDLE, T), None);
+        assert_eq!(estimate(&Config::default(), &[], &[], &IDLE, None, T), None);
+    }
+
+    fn bms(age: u64, pct: u8, amps: f32) -> Bms {
+        Bms {
+            read_at: T - age,
+            battery: Battery {
+                pct,
+                amps,
+                ..Battery::default()
+            },
+            ..Bms::default()
+        }
+    }
+
+    #[test]
+    fn takes_the_charge_from_the_bms() {
+        let periods = [period(-5, 0, Source::Inverter)];
+        let r = estimate(&cfg(), &periods, &[], &IDLE, Some(&bms(60, 70, -9.0)), T).unwrap();
+        assert!(r.measured);
+        assert_eq!((r.pct, r.minutes, r.full_in), (70.0, 420, None));
+    }
+
+    #[test]
+    fn counts_on_when_the_board_is_silent() {
+        let periods = [period(-5, 0, Source::Inverter)];
+        let old = bms(2 * 3_600, 70, -9.0);
+        let r = estimate(&cfg(), &periods, &[], &IDLE, Some(&old), T).unwrap();
+        assert!(!r.measured && (r.pct - 50.0).abs() < 0.1);
+        // The user has read the app since.
+        let mut c = cfg();
+        c.inverter_read_at = hours(-1, 0).0;
+        c.inverter_read_pct = 90;
+        let r = estimate(&c, &periods, &[], &IDLE, Some(&old), T).unwrap();
+        assert!((r.pct - 80.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn tells_charging_by_the_current() {
+        let mains = [period(-1, 0, Source::Mains)];
+        let full_in = |b: Bms| {
+            estimate(&cfg(), &mains, &[], &IDLE, Some(&b), T)
+                .unwrap()
+                .full_in
+        };
+        assert_eq!(full_in(bms(9, 80, 17.0)), Some(60));
+        assert_eq!(full_in(bms(9, 99, 0.0)), Some(0));
+        // On the mains, but the charger is not switched on.
+        assert_eq!(full_in(bms(9, 40, 0.0)), None);
+        assert_eq!(full_in(bms(9, 99, -5.0)), None);
     }
 }

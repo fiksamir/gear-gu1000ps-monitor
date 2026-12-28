@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 use gear_ups::update;
 
+use gear_ups::bms::{self, Bms};
 use gear_ups::events::{self, Event};
 use gear_ups::hid::Ups;
 use gear_ups::channel::{self, Channel, Light};
@@ -59,6 +60,8 @@ pub struct View {
     pub schedule: Arc<Schedule>,
     /// What the outage channel says about the power, if one is set.
     pub lights: Arc<Vec<Light>>,
+    /// The last reading of the inverter battery's BMS, of whichever board.
+    pub bms: Option<Arc<Bms>>,
 }
 
 pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
@@ -68,6 +71,7 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
         let mut log_modified: Option<SystemTime> = None;
         let mut schedule_modified: Option<SystemTime> = None;
         let mut channel_modified: Option<SystemTime> = None;
+        let mut bms_modified: Option<SystemTime> = None;
         let mut ups: Option<(Ups, f32)> = None;
         let history = shared
             .lock()
@@ -94,6 +98,7 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
             let new_schedule =
                 if_changed(&schedule::path(), &mut schedule_modified, Schedule::load);
             let new_channel = if_changed(&channel::path(), &mut channel_modified, Channel::load);
+            let new_bms = if_changed(&bms::path(), &mut bms_modified, Bms::load_any);
             if let Ok(mut h) = history.lock() {
                 h.refresh();
                 if let Some(Ok((st, _))) = &direct {
@@ -109,6 +114,9 @@ pub fn spawn_poller(ctx: eframe::egui::Context) -> Arc<Mutex<View>> {
                 }
                 if let Some(c) = new_channel {
                     v.lights = Arc::new(c.lights());
+                }
+                if let Some(b) = new_bms {
+                    v.bms = Some(Arc::new(b));
                 }
                 if let Some((log, events)) = new_log {
                     v.log = log;

@@ -6,13 +6,14 @@ use gear_ups::channel::{fill, Light};
 use gear_ups::config::Config;
 use gear_ups::events::duration_text;
 use gear_ups::history::GAP_SECS;
-use gear_ups::reserve::{Reserve, LOW_PCT};
+use gear_ups::reserve::Reserve;
 use gear_ups::schedule::{hm, Day, Range, Schedule};
 use gear_ups::snapshot::unix_now;
 use gear_ups::supply::{totals, Period, Source};
 
 use crate::backend::View;
 use crate::chart::{civil_from_days, date_time, utc_offset_secs, weekday, WEEKDAYS};
+use crate::inverter::charge_color;
 use crate::theme;
 use crate::tray::Level;
 
@@ -264,16 +265,11 @@ pub fn status_card(ui: &mut egui::Ui, view: &View, cfg: &Config, reserve: Option
             });
         }
         if let Some(r) = reserve {
-            let color = match r.pct {
-                p if p < LOW_PCT => Level::Alarm,
-                p if p < 50.0 => Level::Warn,
-                _ => Level::Ok,
-            }
-            .color();
+            let color = charge_color(r.pct);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Акумулятор інвертора");
                 ui.label(
-                    RichText::new(format!("~{:.0} %", r.pct))
+                    RichText::new(r.pct_text())
                         .strong()
                         .color(color),
                 );

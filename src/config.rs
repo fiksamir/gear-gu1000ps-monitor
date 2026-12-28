@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bms;
 use crate::channel;
 use crate::schedule;
 use crate::winutil::{data_dir, log};
@@ -63,6 +64,8 @@ pub struct Config {
     /// The charge last read off the battery's own app, and when (unix).
     pub inverter_read_pct: u32,
     pub inverter_read_at: u64,
+    /// Address of the board that reads that battery's BMS (empty = none).
+    pub inverter_bms_host: String,
 }
 
 /// A value kept out of the log: `Config` is logged with `{:?}`.
@@ -107,6 +110,7 @@ impl Default for Config {
             inverter_charge_hours: 6,
             inverter_read_pct: 100,
             inverter_read_at: 0,
+            inverter_bms_host: String::new(),
         }
     }
 }
@@ -179,6 +183,7 @@ impl Config {
         self.inverter_other_w = self.inverter_other_w.min(10_000);
         self.inverter_charge_hours = self.inverter_charge_hours.clamp(1, 48);
         self.inverter_read_pct = self.inverter_read_pct.min(100);
+        self.inverter_bms_host = bms::clean_host(&self.inverter_bms_host);
         self.telegram_token.0 = self.telegram_token.0.trim().to_string();
         self
     }

@@ -38,6 +38,7 @@ const NimBLEUUID WRITE("ff02");
 struct State {
   bool have = false;
   jbd::Basic basic{};
+  jbd::Cells cells{};
   uint32_t read_at = 0;
   String stage = "starting";
   String error;
@@ -153,7 +154,32 @@ void on_notify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   xSemaphoreGive(reply_ready);
 }
 
-// Null when it went well, otherwise what failed.
+// Sends a request until `parse` accepts the answer. Null when it went well,
+// otherwise what failed.
+template <typename T>
+const char* request(NimBLEClient* client, NimBLERemoteCharacteristic* out,
+                    const uint8_t (&frame)[7], bool (*parse)(const uint8_t*, size_t, T&),
+                    T& into) {
+  const char* error = "no answer";
+  // A sleeping BMS often misses the first request.
+  for (int i = 0; i < ASK_TIMES && client->isConnected(); i++) {
+    // Stops a late piece of the previous answer from mixing in.
+    delay(200);
+    reply.reset();
+    xSemaphoreTake(reply_ready, 0);
+    if (!out->writeValue(frame, sizeof(frame), !out->canWriteNoResponse())) {
+      error = "cannot send the request";
+      continue;
+    }
+    if (xSemaphoreTake(reply_ready, pdMS_TO_TICKS(REPLY_MS)) != pdTRUE) continue;
+    const String raw = hex(reply.data(), reply.size());
+    with_state([&](State& st) { st.frame = raw; });
+    if (reply_ok && parse(reply.data(), reply.size(), into)) return nullptr;
+    error = "damaged answer";
+  }
+  return error;
+}
+
 const char* ask(NimBLEClient* client) {
   NimBLERemoteService* service = client->getService(SERVICE);
   if (!service) return "no service FF00";
@@ -164,36 +190,22 @@ const char* ask(NimBLEClient* client) {
   const int rssi = client->getRssi();
 
   stage("asking");
-  const char* error = "no answer";
-  // A sleeping BMS often misses the first request.
-  for (int i = 0; i < ASK_TIMES && client->isConnected(); i++) {
-    // Stops a late piece of the previous answer from mixing in.
-    delay(200);
-    reply.reset();
-    xSemaphoreTake(reply_ready, 0);
-    if (!out->writeValue(jbd::READ_BASIC, sizeof(jbd::READ_BASIC), !out->canWriteNoResponse())) {
-      error = "cannot send the request";
-      continue;
-    }
-    if (xSemaphoreTake(reply_ready, pdMS_TO_TICKS(REPLY_MS)) != pdTRUE) continue;
-    jbd::Basic basic;
-    const bool good = reply_ok && jbd::parse_basic(reply.data(), reply.size(), basic);
-    const String raw = hex(reply.data(), reply.size());
-    with_state([&](State& st) {
-      st.frame = raw;
-      if (!good) return;
-      st.have = true;
-      st.basic = basic;
-      st.read_at = now_s();
-      st.rssi = rssi;
-      st.reads++;
-    });
-    if (good) {
-      Serial.printf("[ble] %u%% %.2f V %.2f A\n", basic.pct, basic.volts, basic.amps);
-      return nullptr;
-    }
-    error = "damaged answer";
+  jbd::Basic basic;
+  if (const char* error = request(client, out, jbd::READ_BASIC, jbd::parse_basic, basic)) {
+    return error;
   }
+  Serial.printf("[ble] %u%% %.2f V %.2f A\n", basic.pct, basic.volts, basic.amps);
+  // The rest is worth having without the cells too.
+  jbd::Cells cells{};
+  const char* error = request(client, out, jbd::READ_CELLS, jbd::parse_cells, cells);
+  with_state([&](State& st) {
+    st.have = true;
+    st.basic = basic;
+    st.cells = error ? jbd::Cells{} : cells;
+    st.read_at = now_s();
+    st.rssi = rssi;
+    st.reads++;
+  });
   return error;
 }
 
@@ -254,16 +266,23 @@ void serve_battery() {
   char buf[384];
   snprintf(buf, sizeof(buf),
            "{\"battery\":{\"pct\":%u,\"volts\":%.2f,\"amps\":%.2f,\"left_ah\":%.2f,"
-           "\"full_ah\":%.2f,\"cycles\":%u,\"protection\":%u,\"charge_on\":%s,"
+           "\"full_ah\":%.2f,\"cycles\":%u,\"balancing\":%lu,\"protection\":%u,\"charge_on\":%s,"
            "\"discharge_on\":%s,\"cells\":%u,\"temps_c\":[",
-           b.pct, b.volts, b.amps, b.left_ah, b.full_ah, b.cycles, b.protection,
+           b.pct, b.volts, b.amps, b.left_ah, b.full_ah, b.cycles,
+           static_cast<unsigned long>(b.balancing), b.protection,
            b.charge_on ? "true" : "false", b.discharge_on ? "true" : "false", b.cells);
   String body = buf;
   for (size_t i = 0; i < b.temps; i++) {
     if (i) body += ",";
     body += String(b.temp_c[i], 1);
   }
-  body += "]},\"age_s\":" + String(now_s() - st.read_at) + "}";
+  body += "],\"cells_mv\":[";
+  for (size_t i = 0; i < st.cells.count; i++) {
+    if (i) body += ",";
+    body += String(st.cells.mv[i]);
+  }
+  body += "],\"rssi\":" + String(st.rssi);
+  body += "},\"age_s\":" + String(now_s() - st.read_at) + "}";
   send_json(body);
 }
 

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 
 use gear_ups::battery::{self, runtime_text};
+use gear_ups::bms::Bms;
 use gear_ups::config::{Config, Secret};
 use gear_ups::events::{self, Kind as EventKind};
 use gear_ups::protocol::{self, Status};
@@ -18,6 +19,7 @@ use gear_ups::telegram::BotState;
 use crate::backend::{self, Outcome, SvcState, UpdateState, View};
 use crate::chart;
 use crate::diagram;
+use crate::inverter;
 use crate::supply;
 use crate::theme;
 use crate::tray::{Level, Requests, Tray};
@@ -39,6 +41,7 @@ enum Tab {
     Status,
     Chart,
     Power,
+    Inverter,
     Events,
     Settings,
 }
@@ -140,6 +143,11 @@ impl GuiApp {
     }
 }
 
+/// The reading of the board that is configured now.
+fn bms_of<'a>(v: &'a View, cfg: &Config) -> Option<&'a Bms> {
+    v.bms.as_deref().filter(|b| b.is_of(cfg))
+}
+
 fn mmss(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
@@ -180,7 +188,7 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
             recent: &history.samples,
         };
         let now = snapshot::unix_now();
-        s.reserve = reserve::estimate(cfg, &history.supply, lights, &loads, now);
+        s.reserve = reserve::estimate(cfg, &history.supply, lights, &loads, bms_of(v, cfg), now);
     }
     match v.service {
         SvcState::NotInstalled => {
@@ -292,7 +300,7 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
                 s.detail += &format!(" Акумулятора вистачить приблизно на {left}.");
                 if r.low() {
                     s.level = Level::Alarm;
-                    s.title = format!("Акумулятор інвертора розряджається: ~{:.0} %", r.pct);
+                    s.title = format!("Акумулятор інвертора розряджається: {}", r.pct_text());
                 }
             }
         } else {
@@ -304,7 +312,7 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
                 _ => "ПК захищено.".into(),
             };
             if let Some(r) = s.reserve.filter(|r| r.full_in.is_some_and(|m| m > 0)) {
-                s.detail += &format!(" Акумулятор інвертора заряджається: ~{:.0} %.", r.pct);
+                s.detail += &format!(" Акумулятор інвертора заряджається: {}.", r.pct_text());
             }
         }
     }
@@ -416,20 +424,25 @@ impl eframe::App for GuiApp {
             .show(ui, |ui| {
                 theme::banner(ui, summary.level.color(), &summary.title, &summary.detail);
                 ui.add_space(10.0);
+                let tabs = [
+                    (Tab::Status, "🏠  Стан"),
+                    (Tab::Chart, "📈  Показники"),
+                    (Tab::Power, "💡  Світло"),
+                    (Tab::Inverter, "🔋  Інвертор"),
+                    (Tab::Events, "⚡  Події"),
+                    (Tab::Settings, "⚙  Налаштування"),
+                ];
+                let wide = ui.available_width() >= theme::WIDE_MIN;
+                // A narrow window has no room for the icons.
+                let tabs = tabs.map(|(tab, label)| {
+                    let bare = label.split_once("  ").map_or(label, |(_, text)| text);
+                    (tab, if wide { label } else { bare })
+                });
                 ui.horizontal(|ui| {
-                    theme::segmented(
-                        ui,
-                        &mut self.tab,
-                        &[
-                            (Tab::Status, "🏠  Стан"),
-                            (Tab::Chart, "📈  Показники"),
-                            (Tab::Power, "💡  Світло"),
-                            (Tab::Events, "⚡  Події"),
-                            (Tab::Settings, "⚙  Налаштування"),
-                        ],
-                    );
+                    theme::segmented(ui, &mut self.tab, &tabs);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("ℹ  Про програму").clicked() {
+                        let about = if wide { "ℹ  Про програму" } else { "ℹ" };
+                        if ui.button(about).clicked() {
                             self.show_about = true;
                         }
                     });
@@ -490,6 +503,20 @@ impl eframe::App for GuiApp {
                         .id_salt("power")
                         .auto_shrink([false, false])
                         .show(ui, |ui| supply::tab(ui, &view, &self.saved));
+                }
+                Tab::Inverter => {
+                    let bms = bms_of(&view, &self.saved);
+                    let to_settings = egui::ScrollArea::vertical()
+                        .id_salt("inverter")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let now = snapshot::unix_now();
+                            inverter::tab(ui, bms, &self.saved, summary.reserve, now)
+                        })
+                        .inner;
+                    if to_settings {
+                        self.tab = Tab::Settings;
+                    }
                 }
             });
 
@@ -676,6 +703,17 @@ impl GuiApp {
             ui.label(weak(
                 "Загальна ємність усіх акумуляторів; 0 — не показувати. Зберігається кнопкою «Зберегти».",
             ));
+            ui.horizontal(|ui| {
+                ui.label("Адреса плати з BMS");
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.inverter_bms_host)
+                        .hint_text("gear-bms.local")
+                        .desired_width(180.0),
+                );
+            });
+            ui.label(weak(
+                "Плата ESP32 біля акумулятора передає його справжній заряд. Порожньо — заряд лише за оцінкою.",
+            ));
             let Some(reserve) = reserve else {
                 return;
             };
@@ -683,6 +721,9 @@ impl GuiApp {
                 "Зараз разом ~{} Вт, з них ДБЖ ~{} Вт за його показниками.",
                 reserve.total_w, reserve.ups_w
             )));
+            if reserve.measured {
+                return;
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Заряд за застосунком BMS");
@@ -1550,6 +1591,7 @@ impl GuiApp {
                     inverter_charge_hours: self.saved.inverter_charge_hours,
                     inverter_read_pct: self.saved.inverter_read_pct,
                     inverter_read_at: self.saved.inverter_read_at,
+                    inverter_bms_host: self.saved.inverter_bms_host.clone(),
                     ..Config::default()
                 };
             }

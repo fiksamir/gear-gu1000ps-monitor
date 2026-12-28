@@ -7,6 +7,7 @@ mod app;
 mod backend;
 mod chart;
 mod diagram;
+mod inverter;
 mod supply;
 mod theme;
 mod tray;
@@ -182,7 +183,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([1100.0, 830.0])
-            .with_min_inner_size([560.0, 520.0])
+            .with_min_inner_size([640.0, 520.0])
             .with_icon(Arc::new(icon))
             .with_visible(!start_hidden),
         ..Default::default()

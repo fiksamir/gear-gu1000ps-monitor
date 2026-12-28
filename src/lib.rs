@@ -1,6 +1,7 @@
 //! Shared code of the `gear-ups` CLI/service and the `gear-ups-gui` tray app.
 
 pub mod battery;
+pub mod bms;
 pub mod channel;
 pub mod config;
 pub mod events;
