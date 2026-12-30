@@ -55,9 +55,10 @@ unsafe extern "system" fn proc(
 }
 
 /// Remembers the size of the contents, or asks to bring it back if the
-/// window has collapsed. When the scale changes (say, with a new monitor)
-/// while the window is minimized, winit takes the empty contents of the
-/// minimized window for its size, and it is restored as a bare frame.
+/// window has collapsed. Seen once, after the monitor was replaced: the
+/// window was a bare frame around empty contents. Probably winit took the
+/// contents of the minimized window for its size when the scale changed,
+/// but sending it WM_DPICHANGED while minimized did not reproduce this.
 unsafe fn check_size(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd) != 0 {
