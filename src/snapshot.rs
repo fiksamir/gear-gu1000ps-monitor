@@ -48,10 +48,13 @@ pub struct Snapshot {
     pub battery_learned_on: Option<String>,
     #[serde(default)]
     pub telegram: Option<BotState>,
-    /// Since when (unix seconds) the input has been as flat as a separate
-    /// battery inverter's (see `inverter::Detector`), on mains only.
+    /// Since when (unix seconds) the input has been a separate battery
+    /// inverter's (see `inverter::Detector`), unless the UPS is on battery.
     #[serde(default)]
     pub inverter_since_unix: Option<u64>,
+    /// Its battery's BMS says so, not only the flat voltage.
+    #[serde(default)]
+    pub inverter_by_bms: bool,
     /// The inverter battery's charge, if one is set up.
     #[serde(default)]
     pub reserve: Option<Reserve>,

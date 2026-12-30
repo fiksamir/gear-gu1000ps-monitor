@@ -284,7 +284,11 @@ fn summarize(v: &View, cfg: &Config) -> Summary {
         let outlook = supply::outlook(&v.schedule, &cfg.outage_group, snapshot::unix_now());
         if let Some(since) = snap.inverter_since_unix {
             s.inverter = true;
-            s.title = "Схоже, живлення від інвертора".into();
+            s.title = if snap.inverter_by_bms {
+                "Живлення від інвертора".into()
+            } else {
+                "Схоже, живлення від інвертора".into()
+            };
             let lasted = snapshot::unix_now().saturating_sub(since);
             let plan = match outlook {
                 Some((true, Some(when))) => format!(" За графіком світло ввімкнуть {when}."),

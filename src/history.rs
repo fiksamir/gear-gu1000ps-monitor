@@ -220,8 +220,10 @@ pub struct Reader {
     /// What fed the input over `samples`; the means of the archive are too
     /// coarse to tell.
     pub tracker: Tracker,
-    /// How many of `samples` `tracker` has seen.
+    /// How many of `samples` `tracker` has seen, and the time of the last of
+    /// `bms` it has.
     tracked: usize,
+    bms_tracked: u64,
     /// `supply.csv` and its size when read.
     recorded: Vec<Period>,
     recorded_len: u64,
@@ -244,6 +246,7 @@ impl Reader {
             self.offset = 0;
             self.tracker = Tracker::new(Detector::knowing(inverter::load_usual()));
             self.tracked = 0;
+            self.bms_tracked = 0;
             if let Ok(text) = fs::read_to_string(old_path()) {
                 parse_all(&text, &mut self.samples);
             }
@@ -261,10 +264,12 @@ impl Reader {
             self.recorded_len = len;
             changed = true;
         }
+        // First, as the tracker needs it.
+        let bms_changed = bms::follow(&mut self.bms_offset, &mut self.bms);
         if changed {
             self.track();
         }
-        changed |= bms::follow(&mut self.bms_offset, &mut self.bms);
+        changed |= bms_changed;
         let path = archive_path();
         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if len < self.archive_offset {
@@ -290,7 +295,13 @@ impl Reader {
     }
 
     fn track(&mut self) {
+        let mut next = self.bms.partition_point(|p| p.t <= self.bms_tracked);
         for s in &self.samples[self.tracked.min(self.samples.len())..] {
+            while let Some(p) = self.bms.get(next).filter(|p| p.t <= s.t) {
+                self.tracker.detector.note_bms(p.t, p.amps);
+                self.bms_tracked = p.t;
+                next += 1;
+            }
             self.tracker.push(s);
         }
         self.tracked = self.samples.len();

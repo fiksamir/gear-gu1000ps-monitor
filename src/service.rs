@@ -489,17 +489,28 @@ impl Monitor {
 
     fn track_supply(&mut self, s: &history::Sample) {
         let was = self.supply.detector.since();
+        if let Some(b) = Bms::load(&self.cfg) {
+            self.supply.detector.note_bms(b.read_at, b.battery.amps);
+        }
         self.supply.push(s);
         let now = self.supply.detector.since();
+        let by_bms = self.supply.detector.by_bms();
         self.record_supply();
         match (was, now) {
+            (None, Some(_)) if by_bms == Some(true) => {
+                log("акумулятор інвертора розряджається: ДБЖ живиться від інвертора");
+            }
             (None, Some(since)) => log(&format!(
                 "вхідна напруга вже {} хв тримається рівно {:.0} В: схоже, ДБЖ живиться від інвертора",
                 s.t.saturating_sub(since) / 60,
                 s.input_v
             )),
-            // Going on battery is logged on its own.
-            (Some(since), None) if !s.on_battery => log(&format!(
+            (Some(_), None) if by_bms == Some(false) => {
+                log("акумулятор інвертора більше не розряджається: ДБЖ живиться від мережі");
+            }
+            // Going on battery is logged on its own; after a gap in the
+            // readings it is not known yet.
+            (Some(since), None) if !s.on_battery && !self.supply.detector.just_reset() => log(&format!(
                 "вхідна напруга знову коливається, як у мережі (рівною була {})",
                 events::duration_text(s.t.saturating_sub(since) as i64)
             )),
@@ -803,6 +814,7 @@ impl Monitor {
                 .detector
                 .since()
                 .filter(|_| connected && !on_battery),
+            inverter_by_bms: self.supply.detector.by_bms() == Some(true),
             reserve: self.reserve,
         });
     }

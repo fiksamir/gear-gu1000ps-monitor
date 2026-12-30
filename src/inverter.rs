@@ -8,7 +8,11 @@
 //! a gap in the readings counts. Once long stretches have shown the inverter's
 //! usual voltage, it is told apart sooner and more surely: it sits on that very
 //! volt from the first minutes, while mains only wanders around it. Still a
-//! likelihood, not a fact.
+//! likelihood, not a fact: under a heavy load, say, the inverter sags a volt.
+//!
+//! The BMS of the inverter's battery, if there is one, knows better: a battery
+//! being discharged feeds the input, one at rest or charging does not. While
+//! its readings are fresh they decide, and the voltage only fills in for them.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -16,6 +20,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bms::{FRESH_SECS, IDLE_A};
 use crate::history::GAP_SECS;
 use crate::winutil::data_dir;
 
@@ -33,6 +38,12 @@ const QUICK_SECS: u64 = 5 * 60;
 /// ...and over a full window at least this share has to be on it: quiet mains
 /// next to it stays below 0.8, the inverter above 0.9.
 const EXACT: f32 = 0.85;
+/// The battery gives at least this much while it feeds the PC (seen: 8 A and
+/// more). Less than that, but more than `IDLE_A`, tells nothing.
+const DISCHARGE_A: f32 = 5.0;
+/// The BMS's current lags behind a switch of the supply: a reading sooner
+/// than this after the input came back is about the time before.
+const SETTLE_SECS: u64 = 15;
 /// Below this the input is a dropout, not a supply.
 const MIN_INPUT_V: f32 = 100.0;
 
@@ -56,6 +67,10 @@ pub struct Detector {
     known: Option<i32>,
     /// Readings per volt since `reset_at`.
     run: HashMap<i32, u64>,
+    /// The last BMS reading that told the source: when, and whether it is
+    /// the inverter; and the last one that told mains.
+    told: Option<(u64, bool)>,
+    told_mains: Option<u64>,
 }
 
 /// Stretches at least this long teach the inverter's usual voltage.
@@ -72,6 +87,31 @@ impl Detector {
             known,
             ..Detector::default()
         }
+    }
+
+    /// Takes a reading of the inverter battery's BMS (positive amps while
+    /// charging); it counts from the next `push` on.
+    pub fn note_bms(&mut self, t: u64, amps: f32) {
+        if amps <= -DISCHARGE_A {
+            self.told = Some((t, true));
+        } else if amps > -IDLE_A {
+            self.told = Some((t, false));
+            self.told_mains = Some(t);
+        }
+    }
+
+    /// Whether the input is the inverter's according to the BMS; None
+    /// without a fresh reading of the present supply.
+    pub fn by_bms(&self) -> Option<bool> {
+        let settled = self.reset_at? + SETTLE_SECS;
+        self.told
+            .filter(|&(at, _)| at >= settled && at + FRESH_SECS >= self.last_t)
+            .map(|(_, inverter)| inverter)
+    }
+
+    /// The last reading was the first one after a dropout or a gap.
+    pub fn just_reset(&self) -> bool {
+        self.reset_at == Some(self.last_t)
     }
 
     /// Feeds one reading; returns since when (unix seconds) the input has
@@ -93,7 +133,17 @@ impl Detector {
         self.reset_at.get_or_insert(t);
         self.last_t = t;
         *self.run.entry(v).or_default() += 1;
-        self.relearn();
+        let by_bms = self.by_bms();
+        // Since the input came back it was mains, and it has not switched.
+        let mains_at = self
+            .told_mains
+            .filter(|&at| self.reset_at.is_some_and(|r| at >= r + SETTLE_SECS));
+        if by_bms == Some(false) {
+            self.end_stretch();
+        }
+        if self.since.is_some() || mains_at.is_none() {
+            self.relearn();
+        }
         if self.since.is_some() {
             *self.stretch.entry(v).or_default() += 1;
         }
@@ -110,6 +160,18 @@ impl Detector {
                     self.counts.remove(&ov);
                 }
             }
+        }
+        match by_bms {
+            Some(true) => {
+                if self.since.is_none() {
+                    self.since = mains_at.or(self.reset_at);
+                    self.stretch = self.run.clone();
+                }
+                return self.since;
+            }
+            Some(false) => return None,
+            None if self.since.is_none() && mains_at.is_some() => return None,
+            None => {}
         }
         let first = self.window.front().map_or(t, |&(first, _)| first);
         let span = t - first;
@@ -331,6 +393,62 @@ mod tests {
         assert!(feed(&mut d, 4010, (0..200).map(|_| 226.0)).is_some());
         // Still flat, but around another voltage.
         assert_eq!(feed(&mut d, 5010, (0..100).map(|_| 228.0)), None);
+    }
+
+    /// The inverter's 226 V sagging to 225 V every other reading.
+    fn sagging(n: usize) -> impl Iterator<Item = f32> {
+        (0..n).map(|i| if i % 2 == 0 { 226.0 } else { 225.0 })
+    }
+
+    #[test]
+    fn a_discharging_battery_tells_the_inverter() {
+        let mut d = taught();
+        // By its voltage alone a loaded inverter goes unnoticed.
+        assert_eq!(feed(&mut d.clone(), 4010, sagging(400)), None);
+        assert_eq!(feed(&mut d, 4010, sagging(10)), None);
+        d.note_bms(4055, -12.0);
+        assert_eq!(d.push(4060, 225.0, false), Some(4010));
+        // It stays so while the BMS says it, however the voltage goes...
+        for i in 1..200 {
+            let t = 4060 + i * 5;
+            d.note_bms(t, -12.0);
+            assert_eq!(d.push(t, 220.0 + (i % 9) as f32, false), Some(4010));
+        }
+        // ...and ends with it.
+        d.note_bms(5060, 0.0);
+        assert_eq!(d.push(5065, 226.0, false), None);
+    }
+
+    #[test]
+    fn the_inverter_outlasts_a_silent_bms() {
+        let mut d = taught();
+        feed(&mut d, 4010, sagging(10));
+        d.note_bms(4055, -12.0);
+        assert_eq!(feed(&mut d, 4060, sagging(400)), Some(4010));
+    }
+
+    #[test]
+    fn a_resting_or_charging_battery_tells_mains() {
+        for amps in [0.0, 17.0] {
+            let mut d = taught();
+            feed(&mut d, 4010, (0..10).map(|_| 226.0));
+            d.note_bms(4055, amps);
+            // Flat for hours, and the BMS silent for most of them.
+            assert_eq!(feed(&mut d, 4060, (0..2000).map(|_| 226.0)), None);
+        }
+    }
+
+    #[test]
+    fn a_bms_reading_that_tells_nothing_is_skipped() {
+        let mut d = taught();
+        // From before the switch, right after it, and too small a current.
+        d.note_bms(4000, -12.0);
+        assert_eq!(d.push(4010, 230.0, false), None);
+        d.note_bms(4017, -12.0);
+        assert_eq!(d.push(4020, 230.0, false), None);
+        d.note_bms(4040, -2.2);
+        assert_eq!(d.push(4045, 230.0, false), None);
+        assert_eq!(d.by_bms(), None);
     }
 
     #[test]

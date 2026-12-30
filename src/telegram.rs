@@ -815,6 +815,11 @@ fn describe(snap: &Snapshot, cfg: &Config) -> String {
         }
     } else {
         match snap.inverter_since_unix {
+            Some(since) if snap.inverter_by_bms => lines.push(format!(
+                "🔌 Живлення від інвертора вже {}, {:.0} В.",
+                duration_text(crate::snapshot::unix_now().saturating_sub(since) as i64),
+                st.input_v
+            )),
             Some(since) => lines.push(format!(
                 "🔌 Схоже, живлення від інвертора: вхід уже {} рівно {:.0} В.",
                 duration_text(crate::snapshot::unix_now().saturating_sub(since) as i64),
