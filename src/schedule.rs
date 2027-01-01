@@ -62,7 +62,8 @@ pub struct Day {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Schedule {
-    /// When DTEK last changed the schedule, as it says itself.
+    /// When the schedule last changed: local "28.12.2026 20:12" as DTEK says
+    /// itself, or else the mirror's own UTC "2027-01-01T13:06:05.941Z".
     pub updated: String,
     /// By days since 1970-01-01, local.
     pub days: BTreeMap<i64, Day>,
@@ -109,9 +110,13 @@ impl Schedule {
         if !found && !data.is_empty() {
             return Err(format!("групи {group} немає"));
         }
-        if let Some(u) = fact["update"].as_str() {
-            self.updated = u.into();
-        }
+        // DTEK's own time is null since the end of 2026. With neither, no time
+        // is better than an old one next to new hours.
+        self.updated = [&fact["update"], &json["lastUpdated"]]
+            .into_iter()
+            .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+            .into();
         Ok(())
     }
 
@@ -231,6 +236,15 @@ mod tests {
         assert_eq!(day.off, [(360, 690), (1080, 1320)]);
         assert_eq!(day.maybe, [(1410, 1440)]);
         assert_eq!(s.updated, "23.12.2026 09:24");
+        // Without DTEK's time the mirror's counts, and never the old one.
+        let mut json = json;
+        json["fact"]["update"] = Value::Null;
+        json["lastUpdated"] = json!("2027-01-01T13:06:05.941Z");
+        s.update(&json, "3.2").unwrap();
+        assert_eq!(s.updated, "2027-01-01T13:06:05.941Z");
+        json["lastUpdated"] = Value::Null;
+        s.update(&json, "3.2").unwrap();
+        assert_eq!(s.updated, "");
         assert!(s.update(&json, "9.9").is_err());
         assert!(s.update(&json!({}), "3.2").is_err());
         assert_eq!(s.days.len(), 1);

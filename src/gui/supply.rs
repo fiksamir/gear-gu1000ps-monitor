@@ -4,7 +4,7 @@ use eframe::egui::{self, pos2, Color32, Rect, RichText, Sense, Vec2};
 
 use gear_ups::channel::{fill, Light};
 use gear_ups::config::Config;
-use gear_ups::events::duration_text;
+use gear_ups::events::{duration_text, parse_time};
 use gear_ups::history::GAP_SECS;
 use gear_ups::reserve::Reserve;
 use gear_ups::schedule::{hm, Day, Range, Schedule};
@@ -315,6 +315,21 @@ pub fn channel_lights<'a>(view: &'a View, cfg: &Config) -> &'a [Light] {
     }
 }
 
+/// "01.01.2027 15:06" from the mirror's UTC time; DTEK's own is local already.
+fn updated_text(updated: &str, offset: i64) -> String {
+    let utc = updated
+        .get(..19)
+        .filter(|_| updated.ends_with('Z'))
+        .and_then(|s| parse_time(&s.replace('T', " ")));
+    let Some(utc) = utc else {
+        return updated.into();
+    };
+    let local = utc + offset;
+    let (year, month, day) = civil_from_days(local.div_euclid(DAY));
+    let minute = (local.rem_euclid(DAY) / 60) as u32;
+    format!("{day:02}.{month:02}.{year} {}", hm(minute))
+}
+
 /// Planned cuts for today and tomorrow and what comes next.
 fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
     if group.is_empty() {
@@ -364,7 +379,8 @@ fn plan_card(ui: &mut egui::Ui, schedule: &Schedule, group: &str, now: u64) {
                 }
             });
             if !schedule.updated.is_empty() {
-                let note = format!("Дані ДТЕК від {}", schedule.updated);
+                let offset = utc_offset_secs(now);
+                let note = format!("Дані ДТЕК від {}", updated_text(&schedule.updated, offset));
                 ui.label(RichText::new(note).size(12.0).color(theme::WEAK));
             }
         },
@@ -602,5 +618,18 @@ fn strip(
         if !lines.is_empty() {
             response.on_hover_text(lines.join("\n"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_the_schedule_time_locally() {
+        let text = |s| updated_text(s, 2 * 3_600);
+        assert_eq!(text("2027-01-01T13:06:05.941Z"), "01.01.2027 15:06");
+        assert_eq!(text("2026-12-31T22:01:34.011Z"), "01.01.2027 00:01");
+        assert_eq!(text("28.12.2026 20:12"), "28.12.2026 20:12");
     }
 }
