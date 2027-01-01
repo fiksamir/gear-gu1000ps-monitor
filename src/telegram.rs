@@ -392,7 +392,9 @@ fn poll_loop(state: Arc<Mutex<BotState>>, target: Target, on_command: impl Fn(Re
             }
             Err(e) => {
                 failures += 1;
-                let permanent = matches!(e, ApiError::Api { .. });
+                // 409 is passing when the board by the inverter stood in for
+                // the PC: it steps back once it notices.
+                let permanent = matches!(e, ApiError::Api { code, .. } if code != 409);
                 if permanent || failures >= FAILURES_TO_REPORT {
                     let msg = e.message();
                     if reported.as_deref() != Some(msg.as_str()) {

@@ -249,9 +249,15 @@ fn parse(text: &str, host: &str, now: u64) -> Result<Bms, String> {
     })
 }
 
-fn update(host: &String) -> Result<(), String> {
+/// What to ask the board. While the PC runs the Telegram bot it says so: silent
+/// for long, it leaves the bot to the board.
+fn url(host: &str, bot: bool) -> String {
+    format!("http://{host}/{}", if bot { "?bot=1" } else { "" })
+}
+
+fn update((host, bot): &(String, bool)) -> Result<(), String> {
     let mut answer = crate::telegram::agent(Duration::from_secs(15))
-        .get(format!("http://{host}/"))
+        .get(url(host, *bot))
         .call()
         .map_err(|e| e.to_string())?;
     if !answer.status().is_success() {
@@ -280,7 +286,10 @@ pub fn spawn() {
     feed::spawn(
         "дані BMS інвертора",
         REFRESH,
-        |c| Some(c.inverter_bms_host).filter(|h| !h.is_empty()),
+        |c| {
+            let bot = !c.telegram_token.0.is_empty();
+            Some((c.inverter_bms_host, bot)).filter(|k| !k.0.is_empty())
+        },
         update,
     );
 }
@@ -303,6 +312,12 @@ mod tests {
         // Its own file reads back the same.
         let text = serde_json::to_string(&b).unwrap();
         assert_eq!(serde_json::from_str::<Bms>(&text).unwrap(), b);
+    }
+
+    #[test]
+    fn tells_the_board_who_runs_the_bot() {
+        assert_eq!(url("gear-bms.local", true), "http://gear-bms.local/?bot=1");
+        assert_eq!(url("gear-bms.local", false), "http://gear-bms.local/");
     }
 
     #[test]

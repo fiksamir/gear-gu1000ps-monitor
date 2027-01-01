@@ -1,18 +1,26 @@
 // Reads the BMS of the inverter's battery over Bluetooth and serves what it
-// says over Wi-Fi: / for gear-ups, /debug to see why there is nothing.
+// says over Wi-Fi: / for gear-ups, /debug to see why there is nothing. While
+// the PC is off it also answers in Telegram in its stead.
 
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <NetworkClientSecure.h>
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <bot.h>
+#include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <jbd.h>
 
 #include "secrets.h"
+#include "telegram_roots.h"
 
 namespace {
 
@@ -30,6 +38,10 @@ constexpr uint32_t WIFI_RETRY_S = 30;
 // Nobody is near to press the reset button.
 constexpr uint32_t WIFI_LOST_RESTART_S = 15 * 60;
 constexpr uint32_t BLE_STUCK_RESTART_S = 5 * 60;
+// Telegram holds the answer for so long when there is nothing new.
+constexpr uint32_t POLL_S = 20;
+constexpr uint32_t TELEGRAM_RETRY_MS = 10'000;
+constexpr uint32_t TASK_STACK = 14'336;
 
 const NimBLEUUID SERVICE("ff00");
 const NimBLEUUID NOTIFY("ff01");
@@ -48,6 +60,8 @@ struct State {
   uint32_t failures = 0;
   String seen;   // JSON array of the last scan
   String frame;  // the last answer, in hex
+  String telegram = "not used yet";
+  uint32_t largest_block = 0;  // free memory in one piece during a request
 };
 
 State state;
@@ -57,7 +71,11 @@ jbd::Assembler reply;
 volatile bool reply_ok = false;
 volatile bool updating = false;
 volatile uint32_t ble_alive = 0;
+// When the PC last asked; from the start it gets the time to do so.
+volatile uint32_t pc_seen = 0;
+volatile bool try_telegram = false;
 
+TaskHandle_t task = nullptr;
 WebServer server(80);
 
 uint32_t now_s() { return static_cast<uint32_t>(esp_timer_get_time() / 1'000'000); }
@@ -209,6 +227,159 @@ const char* ask(NimBLEClient* client) {
   return error;
 }
 
+// ---- Telegram ----
+
+// Only one program at a time may ask Telegram for messages, so the board does
+// it only when the PC has been silent for long.
+bool on_duty() {
+  return BOT_TOKEN[0] && !updating && WiFi.status() == WL_CONNECTED &&
+         now_s() - pc_seen > bot::PC_SILENT_S;
+}
+
+// The HTTP status, or a negative number without an answer.
+int telegram(const char* token, const char* method, const JsonDocument& body,
+             JsonDocument& reply, uint32_t wait_s = 0) {
+  ble_alive = now_s();
+  static const JsonDocument filter = [] {
+    JsonDocument f;
+    f["ok"] = true;
+    f["error_code"] = true;
+    JsonObject update = f["result"][0].to<JsonObject>();
+    update["update_id"] = true;
+    update["message"]["date"] = true;
+    update["message"]["text"] = true;
+    update["message"]["chat"]["id"] = true;
+    update["callback_query"]["id"] = true;
+    update["callback_query"]["message"]["chat"]["id"] = true;
+    return f;
+  }();
+  NetworkClientSecure tls;
+  tls.setCACert(TELEGRAM_ROOTS);
+  tls.setHandshakeTimeout(20);
+  HTTPClient http;
+  http.useHTTP10(true);  // no chunks in the stream
+  http.setReuse(false);
+  http.setConnectTimeout(10'000);
+  http.setTimeout((wait_s + 10) * 1000);
+  // Neither this address nor errors with it may get to /debug: the token is there.
+  if (!http.begin(tls, String("https://api.telegram.org/bot") + token + "/" + method)) return -1;
+  http.addHeader("Content-Type", "application/json");
+  String text;
+  serializeJson(body, text);
+  const int status = http.POST(text);
+  const uint32_t block = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  const bool read = status > 0 && !deserializeJson(reply, http.getStream(),
+                                                   DeserializationOption::Filter(filter));
+  http.end();
+  ble_alive = now_s();
+  const String said = status < 0 ? HTTPClient::errorToString(status) : String(status);
+  Serial.printf("[telegram] %s: %s\n", method, said.c_str());
+  with_state([&](State& st) {
+    st.telegram = String(method) + ": " + said;
+    st.largest_block = block;
+  });
+  return status > 0 && !read ? -2 : status;
+}
+
+bool say(const std::string& text) {
+  JsonDocument body, reply;
+  body["chat_id"] = BOT_CHAT_ID;
+  body["text"] = text;
+  return telegram(BOT_TOKEN, "sendMessage", body, reply) == 200;
+}
+
+bot::Reading reading() {
+  bot::Reading r;
+  with_state([&](State& st) {
+    r.have = st.have;
+    r.age_s = now_s() - st.read_at;
+    r.pct = st.basic.pct;
+    r.volts = st.basic.volts;
+    r.amps = st.basic.amps;
+    r.left_ah = st.basic.left_ah;
+  });
+  return r;
+}
+
+// Outlives a restart: the power blinks when the inverter takes over.
+int told_level() {
+  Preferences p;
+  if (!p.begin("bot", true)) return bot::Alerts::NONE;
+  const int level = p.getInt("told", bot::Alerts::NONE);
+  p.end();
+  return level;
+}
+
+void remember_level(int level) {
+  Preferences p;
+  if (!p.begin("bot", false)) return;
+  p.putInt("told", level);
+  p.end();
+}
+
+void warn_if_low() {
+  static bot::Alerts alerts(told_level());
+  const int before = alerts.told();
+  const bot::Reading r = reading();
+  const int level = alerts.due(r);
+  if (level && say(bot::alert_text(r))) alerts.sent(level);
+  if (alerts.told() != before) remember_level(alerts.told());
+}
+
+// Waits for messages and answers them. False when that failed.
+bool answer_messages(uint32_t wait_s) {
+  static int64_t offset = 0;
+  JsonDocument body, reply;
+  body["offset"] = offset;
+  body["timeout"] = wait_s;
+  body["limit"] = 5;
+  // Telegram remembers this list: the same as gear-ups asks for.
+  body["allowed_updates"].add("message");
+  body["allowed_updates"].add("callback_query");
+  const int status = telegram(BOT_TOKEN, "getUpdates", body, reply, wait_s);
+  if (status == 409) pc_seen = now_s();  // the PC is asking too
+  if (status != 200) return false;
+
+  for (JsonObject u : reply["result"].as<JsonArray>()) {
+    offset = max<int64_t>(offset, u["update_id"].as<int64_t>() + 1);
+    JsonObject message = u["message"];
+    JsonObject button = u["callback_query"];
+    if (message && message["chat"]["id"].as<int64_t>() == BOT_CHAT_ID &&
+        bot::worth_answering(message["date"].as<int64_t>(), time(nullptr))) {
+      say(bot::answer(message["text"] | "", reading()));
+    } else if (button && button["message"]["chat"]["id"].as<int64_t>() == BOT_CHAT_ID) {
+      JsonDocument note, ignored;
+      note["callback_query_id"] = button["id"];
+      note["text"] = "ПК не на зв'язку: кнопка зараз не діє.";
+      telegram(BOT_TOKEN, "answerCallbackQuery", note, ignored);
+    }
+  }
+  return true;
+}
+
+// Between readings, never along with them: one radio and little memory.
+void pause_with_telegram() {
+  const uint32_t from = millis();
+  for (;;) {
+    ble_alive = now_s();
+    const uint32_t passed = millis() - from;
+    if (passed >= PERIOD_MS) return;
+    const uint32_t left_s = (PERIOD_MS - passed) / 1000;
+    if (try_telegram) {
+      // Shows whether Telegram can be reached at all, with a token of no bot.
+      try_telegram = false;
+      JsonDocument none, ignored;
+      none.to<JsonObject>();
+      telegram("1:none", "getMe", none, ignored);
+    } else if (left_s >= 5 && on_duty()) {
+      warn_if_low();
+      if (!answer_messages(min(left_s, POLL_S))) delay(TELEGRAM_RETRY_MS);
+    } else {
+      delay(500);
+    }
+  }
+}
+
 void ble_task(void*) {
   NimBLEClient* client = NimBLEDevice::createClient();
   client->setConnectTimeout(CONNECT_MS);
@@ -243,7 +414,7 @@ void ble_task(void*) {
       if (error) st.failures++;
     });
     stage("waiting");
-    delay(PERIOD_MS);
+    pause_with_telegram();
   }
 }
 
@@ -256,6 +427,8 @@ void send_json(const String& body) {
 
 // Everything here is about the one battery the BMS sits in.
 void serve_battery() {
+  // gear-ups adds this when it runs the bot itself.
+  if (server.hasArg("bot")) pc_seen = now_s();
   State st;
   with_state([&](State& s) { st = s; });
   if (!st.have) {
@@ -287,6 +460,7 @@ void serve_battery() {
 }
 
 void serve_debug() {
+  if (server.hasArg("telegram")) try_telegram = true;
   State st;
   with_state([&](State& s) { st = s; });
   String body = "{\"built\":" + quoted(__DATE__ " " __TIME__);
@@ -295,6 +469,12 @@ void serve_debug() {
   body += ",\"reset_reason\":" + String(static_cast<int>(esp_reset_reason()));
   body += ",\"free_heap\":" + String(ESP.getFreeHeap());
   body += ",\"min_free_heap\":" + String(ESP.getMinFreeHeap());
+  body += ",\"largest_block\":" + String(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  body += ",\"free_stack\":" + String(uxTaskGetStackHighWaterMark(task));
+  body += ",\"bot\":" + quoted(!BOT_TOKEN[0] ? "off" : on_duty() ? "on duty" : "standby");
+  body += ",\"pc_silent_s\":" + String(now_s() - pc_seen);
+  body += ",\"telegram\":" + quoted(st.telegram.c_str());
+  body += ",\"telegram_largest_block\":" + String(st.largest_block);
   body += ",\"wifi_rssi\":" + String(WiFi.RSSI());
   body += ",\"stage\":" + quoted(st.stage.c_str());
   body += ",\"error\":" + (st.error.length() ? quoted(st.error.c_str()) : String("null"));
@@ -364,6 +544,7 @@ void start_services() {
   Serial.printf("[wifi] http://%s/ or http://%s.local/\n", WiFi.localIP().toString().c_str(),
                 HOSTNAME);
   MDNS.begin(HOSTNAME);
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
   server.on("/", HTTP_GET, serve_battery);
   server.on("/debug", HTTP_GET, serve_debug);
   server.on("/update", HTTP_GET, serve_update_login);
@@ -412,7 +593,7 @@ void setup() {
   }
   NimBLEDevice::init("");
   ble_alive = now_s();
-  xTaskCreate(ble_task, "ble", 8192, nullptr, 1, nullptr);
+  xTaskCreate(ble_task, "ble", TASK_STACK, nullptr, 1, &task);
 }
 
 void loop() {

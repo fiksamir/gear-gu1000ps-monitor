@@ -12,3 +12,9 @@ constexpr char OTA_PASSWORD[] = "";
 // shows them. With neither, any device that advertises the JBD service will do.
 constexpr char BMS_ADDRESS[] = "";
 constexpr char BMS_NAME[] = "";
+
+// The Telegram bot of gear-ups, which the board stands in for while the PC is
+// off: the same token, and "chat_id" from %ProgramData%\GearUps\telegram.json.
+// With an empty token it does not.
+constexpr char BOT_TOKEN[] = "";
+constexpr long long BOT_CHAT_ID = 0;
